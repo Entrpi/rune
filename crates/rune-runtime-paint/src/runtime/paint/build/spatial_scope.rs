@@ -17,6 +17,26 @@ use rune_paint::pack_kind_spatial;
 use crate::runtime::paint::paint_ext::*;
 use crate::runtime::paint::soft_edges::{inherit_fade, mixed_fade_overlap_mask};
 mod live_leaf;
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+mod offset;
+/// Without retained paint no subtree moves in a scope of its own offset.
+#[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+mod offset {
+    use rune_motion::{NodeId, Presented, Rect, Scene};
+    use rune_runtime::runtime::{RuntimeCore, motion::scene_access::SceneReadCtx};
+    use rune_runtime::runtime::paint::{inh::{Inh, InhCold}, spatial::{SpatialRigidChild, SpatialRigidScope}};
+
+    pub(super) fn offset_moved(_: &Scene) -> bool { false }
+    pub(super) fn settle_flags(_: &mut Presented) {}
+    pub(super) fn local_rect(_: SceneReadCtx<'_>, _: usize, _: NodeId, shown: Rect, _: [f64; 2], _: f32) -> Rect { shown }
+    pub(super) fn steady(local: Rect, _: Option<&SpatialRigidChild>, _: NodeId, _: f32) -> Rect { local }
+    pub(super) fn node_spills(_: &RuntimeCore, _: &SpatialRigidScope, _: usize) -> bool { false }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_open(
+        _: &mut RuntimeCore, _: usize, _: &mut Presented, _: &mut Inh, _: &mut ([f32; 4], [f32; 4]),
+        _: &mut Option<InhCold>, _: &[(usize, usize, usize)], _: bool, _: bool, _: f32,
+    ) -> bool { false }
+}
 mod rigid;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))] pub(crate) use rigid::reconcile_rigid_scopes;
 
@@ -216,6 +236,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     fn try_open_spatial_promoted_scope(&mut self, i: usize, p: &mut rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)], is_flight: bool, raised: bool, s: f32) -> bool {
         if rigid::rebase_active_rigid(self, i, p) { return false; }
         if !self.paint.spatial.promoted_live_rects.is_empty() && live_leaf::try_open_spatial_live_rect(self, i, p, pinh, *pinh_clips, pcold_buf.as_ref(), layers, is_flight, raised, s) { return true; }
+        if offset::try_open(self, i, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s) { return true; }
         rigid::try_open_spatial_rigid_translate(self, i, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s)
     }
 
@@ -253,6 +274,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         if pc_orig.in_scroll || pc_orig.scroll_rigid_err != 0.0 || pc_orig.snap_phase != 0.0 || pc_orig.snap_phase_err != 0.0 || pc_orig.rigid_gliding != [false; 2] || pc_orig.group_hidden || pc_orig.group_rect != inh::DEFAULT_GROUP_RECT {
             return false;
         }
+        // A scrollport's own whole-pixel snapping would step inside a scope gliding between pixels.
+        if self.paint.spatial.active_rigid_sid().is_some_and(|r| self.paint.spatial.entries[usize::from(r)].by_offset) { return false; }
         let n = self.tree.node(a.i);
         let id = n.id;
         let has_edge_fade = n.scroll_edges.fade > 0.0;
@@ -346,7 +369,6 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             return;
         }
         self.paint.spatial.flatten(s);
-        rigid::snapshot_rigid_scopes(self, s);
         crate::runtime::paint::keep::chunks::rebuild_spatial_draw_chunks(self);
         {
             let inst_stamp = self.instances_digest_key();
@@ -636,6 +658,13 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         }
         build_changed
     }
+}
+
+/// Notes how the nodes inside every `RigidTranslate` scope were painted this frame.
+#[inline]
+pub(super) fn note_rigid_scopes(rt: &mut RuntimeCore) {
+    if rt.paint.spatial.rigid.scopes.is_empty() || !rt.paint.spatial.is_active_entries() { return; }
+    rigid::snapshot_rigid_scopes(rt, rt.env.scale);
 }
 
 fn spatial_rigid_input(e: &SpatialEntry, offset_pt: [f64; 2]) -> ([f32; 2], InhCold) {

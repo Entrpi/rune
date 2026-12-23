@@ -27,6 +27,36 @@ use super::super::state::scratch::shrink_live_vec;
     #[doc(hidden)] pub id: NodeId,
     #[doc(hidden)] pub ttl: u16,
     #[doc(hidden)] pub weight: u32,
+    /// Promoted for its own `prop::OFFSET` rather than for live-size motion.
+    #[doc(hidden)] pub by_offset: bool,
+}
+
+/// How a subtree moved by its own `prop::OFFSET` (`El::live_offset`, `El::offset`) is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum OffsetScopes {
+    /// Painted again at every step.
+    Off,
+    /// One scope that glides between pixels while the offset animates, as ordinary paint does.
+    Glide,
+    /// One scope that steps whole pixels while the offset animates.
+    Pixels,
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+rune_core::tls::thread_local! {
+    #[doc(hidden)] pub static TEST_OFFSET_SCOPES: std::cell::Cell<Option<OffsetScopes>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+#[doc(hidden)] pub fn offset_scopes() -> OffsetScopes {
+    #[cfg(any(test, feature = "test-helpers"))]
+    if let Some(v) = TEST_OFFSET_SCOPES.with(std::cell::Cell::get) { return v; }
+    static MODE: std::sync::OnceLock<OffsetScopes> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match rune_core::env::var("RUNE_OFFSET_SCOPES").as_deref() {
+        Some("glide") => OffsetScopes::Glide,
+        Some("pixels") => OffsetScopes::Pixels,
+        _ => OffsetScopes::Off,
+    })
 }
 
 /// Baseline geometry and live frame delta for one active `SpatialKind::RigidTranslate` scope.
@@ -36,6 +66,10 @@ use super::super::state::scratch::shrink_live_vec;
     #[doc(hidden)] pub parent_sid: u16,
     #[doc(hidden)] pub prev_scope_idx: u16,
     #[doc(hidden)] pub self_origin: bool,
+    /// Moves by the owner's own `prop::OFFSET`: baselines are the subtree at offset zero,
+    /// `delta_pt` is the offset and `left_pt` how far it still has to travel.
+    #[doc(hidden)] pub by_offset: bool,
+    #[doc(hidden)] pub left_pt: [f64; 2],
     #[doc(hidden)] pub dense_preorder: bool,
     #[doc(hidden)] pub node_id: NodeId,
     #[doc(hidden)] pub node_idx: usize,
@@ -116,6 +150,8 @@ impl SpatialRigidChild {
     layout_gen_set: bool,
     prev_had_layer_effects: bool,
     #[doc(hidden)] pub motion: bool,
+    /// Some node's `prop::OFFSET` moved this frame.
+    #[doc(hidden)] pub offset_motion: bool,
 }
 
 impl SpatialRigidState {
@@ -153,6 +189,19 @@ impl SpatialRigidState {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn is_offset_promoted(&self, id: NodeId) -> bool {
+        self.promoted.iter().any(|p| p.id == id && p.by_offset && p.ttl > 0)
+    }
+
+    /// [`Self::promote`] for a subtree moved by its own `prop::OFFSET`.
+    #[inline]
+    #[doc(hidden)] pub fn promote_offset(&mut self, id: NodeId, weight: u32) -> bool {
+        let ok = self.promote(id, weight);
+        if ok && let Some(p) = self.promoted.iter_mut().find(|p| p.id == id) { p.by_offset = true; }
+        ok
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn refresh_ttl(&mut self, id: NodeId, weight: u32) {
         if let Some(p) = self.promoted.iter_mut().find(|p| p.id == id) {
             p.ttl = RIGID_PROMOTE_TTL;
@@ -170,7 +219,7 @@ impl SpatialRigidState {
             return true;
         }
         if self.promoted.len() < MAX_PROMOTED_RIGID {
-            self.promoted.push(PromotedRigid { id, ttl: RIGID_PROMOTE_TTL, weight });
+            self.promoted.push(PromotedRigid { id, ttl: RIGID_PROMOTE_TTL, weight, by_offset: false });
             return true;
         }
         let Some((min_idx, min_w)) =
@@ -181,7 +230,7 @@ impl SpatialRigidState {
         if weight <= min_w.saturating_mul(2) {
             return false;
         }
-        self.promoted[min_idx] = PromotedRigid { id, ttl: RIGID_PROMOTE_TTL, weight };
+        self.promoted[min_idx] = PromotedRigid { id, ttl: RIGID_PROMOTE_TTL, weight, by_offset: false };
         true
     }
 
@@ -203,7 +252,7 @@ impl SpatialRigidState {
         self.layout_gen = live_layout_gen;
         self.layout_gen_set = true;
         self.motion = live_resize_x || springs || gen_changed;
-        if !self.motion && !self.promoted.is_empty() {
+        if !self.motion && !self.offset_motion && !self.promoted.is_empty() {
             if self.prev_had_layer_effects {
                 self.promoted.clear();
             } else {
@@ -248,7 +297,7 @@ impl SpatialRigidState {
         self.prev_child_at.clear();
         self.from_scene_scratch.clear();
         self.prev_had_layer_effects = false;
-        self.motion = false;
+        (self.motion, self.offset_motion) = (false, false);
     }
 
     #[inline]
@@ -277,7 +326,7 @@ impl SpatialRigidState {
             self.prev_children = Vec::new();
             self.from_scene_scratch = Vec::new();
             self.prev_had_layer_effects = false;
-            self.motion = false;
+            (self.motion, self.offset_motion) = (false, false);
         } else {
             shrink_live_vec(&mut self.promoted, 8, false);
             shrink_live_vec(&mut self.scopes, 8, false);

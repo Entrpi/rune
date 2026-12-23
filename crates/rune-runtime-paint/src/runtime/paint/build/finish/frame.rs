@@ -212,6 +212,8 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
+        // Before hover is worked out again below: what that changes isn't painted yet.
+        crate::runtime::paint::build::spatial_scope::note_rigid_scopes(self);
         let vp = [0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale];
         if !self.paint.spatial.is_active_entries() { self.record_scroll_slots(vp); }
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]

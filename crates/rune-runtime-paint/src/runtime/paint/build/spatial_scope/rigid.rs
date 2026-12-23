@@ -39,7 +39,7 @@ use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::paint::keep::{NONE, SCAN_CLEAN, SCAN_LAYOUT_CAND, SCAN_MOVED};
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
-const WOBBLE_PX: f32 = 1.0 / 32.0 + 1e-4;
+pub(super) const WOBBLE_PX: f32 = 1.0 / 32.0 + 1e-4;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const RESTING_TRANSFORM_BITS: [u32; 5] = [0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits(), 0];
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -66,6 +66,7 @@ fn resting_visual_eq(rp: &RigidChildPose, b: &PresentedVisualBits, transform: [u
 pub(super) fn sync_rigid_frame(rt: &mut RuntimeCore) {
     let sp = &mut rt.paint.spatial;
     let live_resize_x = sp.live_resize_x;
+    sp.rigid.offset_motion = super::offset::offset_moved(&rt.scene);
     sp.rigid.sync_motion(live_resize_x, rt.frame.live_size_springs, rt.frame.live_layout_gen);
     if !sp.rigid.promoted.is_empty() {
         let tree = &rt.tree;
@@ -117,8 +118,11 @@ impl Below {
 /// Returns `true` when descendant `i` uses unrebased `Scene` pose sources inside `RigidTranslate`.
 #[inline]
 pub(super) fn node_spills_active_rigid(rt: &RuntimeCore, i: usize) -> bool {
-    if rt.paint.spatial.active_rigid_sid().is_none() { return false; }
+    let Some(rsid) = rt.paint.spatial.active_rigid_sid() else { return false; };
     let n = rt.tree.node(i);
+    if let Some(rs) = rt.paint.spatial.rigid.scopes.iter().find(|rs| rs.sid == rsid && rs.by_offset) {
+        return super::offset::node_spills(rt, rs, i);
+    }
     n.looping.is_some() || rt.scene_rest(n.id).is_some() || rt.scene_get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
 }
 
@@ -129,6 +133,7 @@ pub(super) fn rebase_active_rigid(rt: &RuntimeCore, i: usize, p: &mut Presented)
     let sp = &rt.paint.spatial;
     let Some(rsid) = sp.active_rigid_sid() else { return false; };
     let Some(rs) = sp.rigid.scopes.iter().find(|rs| rs.sid == rsid) else { return false; };
+    if rs.by_offset { super::offset::settle_flags(p); }
     if rs.prev_scope_idx != u16::MAX
         && let Some(pr) = sp.rigid.prev_scopes.get(usize::from(rs.prev_scope_idx))
         && let Some(ch) = sp.rigid.prev_child(pr, i)
@@ -139,6 +144,13 @@ pub(super) fn rebase_active_rigid(rt: &RuntimeCore, i: usize, p: &mut Presented)
         return true;
     }
     let d = rs.delta_pt;
+    if rs.by_offset {
+        let was = sp.rigid.prev_scopes.get(usize::from(rs.prev_scope_idx)).and_then(|pr| sp.rigid.prev_child(pr, i));
+        p.rect = super::offset::steady(super::offset::local_rect(rt.scene_ctx(), i, p.node, p.rect, d, rs.scale), was, p.node, rs.scale);
+        p.anchor.x = (f64::from(p.anchor.x) - d[0]) as f32;
+        p.anchor.y = (f64::from(p.anchor.y) - d[1]) as f32;
+        return true;
+    }
     if d[0] != 0.0 || d[1] != 0.0 {
         p.rect.x = (f64::from(p.rect.x) - d[0]) as f32;
         p.rect.y = (f64::from(p.rect.y) - d[1]) as f32;
@@ -150,7 +162,7 @@ pub(super) fn rebase_active_rigid(rt: &RuntimeCore, i: usize, p: &mut Presented)
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[inline]
-fn node_disallows_rigid(rt: &RuntimeCore, i: usize, id: NodeId) -> bool {
+pub(super) fn node_disallows_rigid(rt: &RuntimeCore, i: usize, id: NodeId, own_offset_ok: bool) -> bool {
     let n = rt.tree.node(i);
     n.has_live_rect() || n.scroll.is_some() || n.scroll_axes.x() || n.sticky.is_some()
         || n.growth.is_some() || n.looping.is_some() || n.above.is_some() || n.vis.has_surface()
@@ -159,7 +171,7 @@ fn node_disallows_rigid(rt: &RuntimeCore, i: usize, id: NodeId) -> bool {
         || n.vis.layer_opacity < 1.0 || n.static_scale != 1.0 || n.vis.uniform_scale_xy() != 1.0
         || n.scale_track() || n.handlers.get().is_some_and(|h| h.press_offset.is_some())
         || pose::size_frac(&rt.scene, n) != [None, None] || rt.paint.row_h_at(i) >= 0.0
-        || rt.scene_get(id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+        || (!own_offset_ok && rt.scene_get(id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0))
         || n.vis.cold.get().is_some_and(|c| {
             matches!(c.paint_contain, Some(PaintContain::Origin(_)))
                 || c.clip_in_scroll || c.no_offset_snap || c.hover_scale.is_some() || c.group_scale.is_some()
@@ -169,21 +181,21 @@ fn node_disallows_rigid(rt: &RuntimeCore, i: usize, id: NodeId) -> bool {
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[inline(always)]
-fn overlaps_cull(r: [f32; 4], vp: [f32; 4]) -> bool {
+pub(super) fn overlaps_cull(r: [f32; 4], vp: [f32; 4]) -> bool {
     r[2] >= vp[0] - 2.0 && r[0] <= vp[2] + 2.0 && r[3] >= vp[1] - 2.0 && r[1] <= vp[3] + 2.0
 }
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn fresh_rigid_scope(
+pub(super) fn fresh_rigid_scope(
     node_id: NodeId, node_idx: usize, subtree_len: usize, dense_preorder: bool, parent_sid: u16, self_origin: bool,
     scale: f32, p: &Presented, base_inh_d_pt: [f32; 2], base_rigid_pt: [f32; 2],
     base_layout_sz_pt: [f32; 2], parent_snap: Option<snap::Parent>,
     base_lo_px: [f32; 2], base_extent_px: [f32; 2], r_exact: [f32; 4],
 ) -> SpatialRigidScope {
     SpatialRigidScope {
-        sid: 0, parent_sid, prev_scope_idx: u16::MAX, self_origin, dense_preorder, node_id, node_idx, subtree_len, scale,
+        sid: 0, parent_sid, prev_scope_idx: u16::MAX, self_origin, by_offset: false, left_pt: [0.0; 2], dense_preorder, node_id, node_idx, subtree_len, scale,
         base_pos_pt: [p.rect.x, p.rect.y], base_rect: [p.rect.x, p.rect.y, p.rect.w, p.rect.h],
         base_anchor: [p.anchor.x, p.anchor.y], base_inh_d_pt, base_rigid_pt, base_layout_sz_pt,
         base_parent_snap: if self_origin { None } else { parent_snap },
@@ -224,7 +236,7 @@ pub(super) fn try_open_spatial_rigid_translate(
         || rt.paint.spatial.active_rigid_sid().is_some() || !rt.paint.spatial.can_push()
         || pinh.clip_id == inh::CLIP_OVERFLOW || pinh_clips.0.map(f32::to_bits) != clip_px.map(f32::to_bits)
         || !(clip_px[2] > clip_px[0] && clip_px[3] > clip_px[1])
-        || node_disallows_rigid(rt, i, id)
+        || node_disallows_rigid(rt, i, id, false) || rt.paint.spatial.rigid.is_offset_promoted(id)
     {
         return false;
     }
@@ -425,7 +437,12 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         if !(((onw - rs.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((onh - rs.base_layout_sz_pt[1]) * s).abs() < 1e-3
             && ((op.rect.w - rs.base_rect[2]) * s).abs() <= WOBBLE_PX && ((op.rect.h - rs.base_rect[3]) * s).abs() <= WOBBLE_PX)
         { continue; }
-        let d = [f64::from(op.rect.x) - f64::from(rs.base_pos_pt[0]), f64::from(op.rect.y) - f64::from(rs.base_pos_pt[1])];
+        let d = if rs.by_offset {
+            let Some(d) = super::offset::moved_only_by_offset(&rt.scene, rs, op.rect, s) else { continue; };
+            d
+        } else {
+            [f64::from(op.rect.x) - f64::from(rs.base_pos_pt[0]), f64::from(op.rect.y) - f64::from(rs.base_pos_pt[1])]
+        };
         if !d[0].is_finite() || !d[1].is_finite() { continue; }
         let mut below = Below::new(tree, rs);
         for (rel, ch) in prev_children[cs..cs + want].iter_mut().enumerate() {
@@ -438,7 +455,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
                 || !prev_seen.get(c).copied().unwrap_or(false) || prev_node_sid.get(c).copied().unwrap_or(0) == 0
             { continue; }
             let Some(rp) = origins.get_rigid(crate::runtime::motion::scene_access::SceneReadCtx::from_geom(tree, geom, &rt.scene), c, cn.id, cn.parent(), crate::runtime::paint::helpers::tree_has_child(tree, c)) else { continue; };
-            if rp.has_rest { continue; }
+            if rp.has_rest && (!rs.by_offset || store.is_animating(cn.id, prop::FRAME)) { continue; }
             let (cnw, cnh) = geom.size(cn);
             if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
             let pose_ok = |rect: Rect, anchor: Vec2| {
@@ -518,9 +535,15 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
                 continue;
             }
             let (cnw, cnh) = geom.size(cn);
+            let base_rect = if rs.by_offset {
+                let r = super::offset::steady(super::offset::local_rect(crate::runtime::motion::scene_access::SceneReadCtx::new(tree, &rt.commit.layout, &rt.scene), c, cn.id, cp.rect, d, s), prev_slice.map(|ps| &ps[rel]), cn.id, s);
+                [r.x, r.y, r.w, r.h]
+            } else {
+                [(f64::from(cp.rect.x) - d[0]) as f32, (f64::from(cp.rect.y) - d[1]) as f32, cp.rect.w, cp.rect.h]
+            };
             children.push(SpatialRigidChild {
                 node_id: cn.id, valid: true, reconciled: false, visible: cp.opacity > 0.001,
-                base_rect: [(f64::from(cp.rect.x) - d[0]) as f32, (f64::from(cp.rect.y) - d[1]) as f32, cp.rect.w, cp.rect.h],
+                base_rect,
                 base_anchor: [(f64::from(cp.anchor.x) - d[0]) as f32, (f64::from(cp.anchor.y) - d[1]) as f32],
                 base_layout_sz_pt: [cnw, cnh],
                 visual: live_leaf::visual_bits(&cp),

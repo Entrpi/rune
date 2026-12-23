@@ -693,3 +693,30 @@ fn a_sliding_pane_keeps_its_scope_after_edits() {
     }
     assert!(closed.is_empty(), "the pane lost its scope after: {closed:?}");
 }
+
+/// A row that slides under a still pointer lights up as it does without a scope.
+#[test]
+fn a_sliding_pane_lights_the_row_that_comes_under_a_still_pointer() {
+    struct State { w: Live<f32> }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = (0..6).map(|i| el().key(format!("r{i}")).size(176.0, 16.0).shrink_by(0.0).fill(palette(i)).hover(rgb(1.0, 1.0, 1.0)).hover_motion(crate::Anim::INSTANT, crate::Anim::INSTANT));
+        let pane = col().key("pane").size(200.0, 200.0).shrink_by(0.0).fill(rgb(0.12, 0.14, 0.18)).children(rows);
+        let region = el().key("region").w(40.0).min_w(0.0).h_full().shrink_by(0.0).live_width(&s.w).clip_soft(0.0).motion_snaps().child(pane);
+        row().size(400.0, 200.0).fill(rgb(0.05, 0.06, 0.08)).child(el().key("main").grow(1.0).min_w(0.0).h_full().fill(rgb(0.08, 0.09, 0.12))).child(region)
+    }
+    let mk = |en: bool| with_spatial_nodes_enabled(en, || {
+        let mut rt = Runtime::new(State { w: Live::new(40.0) }, view, (400.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.pointer_move(300.0, 24.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    });
+    let (mut off, mut on) = (mk(false), mk(true));
+    let mut open = 0;
+    for (k, w) in [60.0f32, 80.0, 95.0, 110.0, 130.0, 130.0, 130.0, 90.0, 70.0, 70.0, 120.0, 120.0, 120.0].into_iter().enumerate() {
+        for (en, rt) in [(false, &mut off), (true, &mut on)] { with_spatial_nodes_enabled(en, || { rt.state.w.set(w); rt.frame(1.0 / 60.0); }); }
+        open += rigid_entries(&on);
+        assert_pixels_eq(&render_cpu(&on, 400, 200), &render_cpu(&off, 400, 200), 400, &format!("frame {k} w={w}"));
+    }
+    assert!(open > 6, "the pane slides in a scope: {open}");
+}

@@ -17,7 +17,7 @@ use rune_paint::{MAX_SPATIAL_NODES, NO_CLIP, SPATIAL_FLAG_EXEMPT_FADE, SpatialNo
 
 mod fade;
 #[doc(hidden)] pub mod rigid;
-#[doc(hidden)] pub use rigid::{MAX_PROMOTED_RIGID, MAX_RIGID_TOTAL_CHILDREN, PromotedRigid, RIGID_PROMOTE_TTL, SpatialRigidChild, SpatialRigidScope, SpatialRigidState};
+#[doc(hidden)] pub use rigid::{OffsetScopes, offset_scopes, MAX_PROMOTED_RIGID, MAX_RIGID_TOTAL_CHILDREN, PromotedRigid, RIGID_PROMOTE_TTL, SpatialRigidChild, SpatialRigidScope, SpatialRigidState};
 use super::damage_emit::FrameDamageHints;
 use super::inh::quantize_px_f64;
 use super::state::pixel_snap::{Rest, round};
@@ -104,7 +104,7 @@ impl Drop for SpatialNodesGuard { fn drop(&mut self) { TEST_SPATIAL_NODES.with(|
     #[doc(hidden)] pub scroll_axes: [bool; 2], #[doc(hidden)] pub anc_scroll: [bool; 2],
     #[doc(hidden)] pub has_edge_fade: bool, #[doc(hidden)] pub has_soft_fade: bool,
     #[doc(hidden)] pub has_potential_fade: bool, #[doc(hidden)] pub has_active_growth: bool,
-    #[doc(hidden)] pub has_stuck_shadow: bool,
+    #[doc(hidden)] pub has_stuck_shadow: bool, #[doc(hidden)] pub by_offset: bool,
     #[doc(hidden)] pub snap_int: [bool; 2], #[doc(hidden)] pub outline_glide: bool, #[doc(hidden)] pub max_chain_depth: u8,
     /// Relative translation `[dx, dy]` (points, `f64`), inherited pre-scroll rigid origin (points, `f32`),
     /// snap phase (px, `f64`), and rigid glide corr (px, `f32`).
@@ -125,7 +125,7 @@ impl SpatialEntry {
         parent: 0, node_id: NodeId(0), node_idx: 0, kind: SpatialKind::Scroll, scroll_axes: [false; 2],
         has_scroll_y_state: false, pixel_locked_y: false, anc_scroll: [false; 2], has_edge_fade: false,
         has_soft_fade: false, has_potential_fade: false, has_active_growth: false,
-        has_stuck_shadow: false,
+        has_stuck_shadow: false, by_offset: false,
         snap_int: [true; 2], outline_glide: false, max_chain_depth: 0, offset_pt: [0.0; 2],
         pre_rigid_pt: [0.0; 2], snap_phase_px: [0.0; 2], rigid_corr_px: [0.0; 2],
         local_clip_px: NO_CLIP, own_bounds_px: NO_CLIP,
@@ -295,7 +295,7 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn has_scroll_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_scroll()) }
     #[inline(always)] #[doc(hidden)] pub fn has_rigid_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_rigid_translate()) }
     #[inline(always)] #[doc(hidden)] pub fn has_scroll_or_rigid_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_container()) }
-    #[inline(always)] #[doc(hidden)] pub fn needs_promoted_scope_check(&self) -> bool { self.frame_enabled && !self.needs_retry && (self.rigid.motion || !self.promoted_live_rects.is_empty() || !self.rigid.promoted.is_empty()) }
+    #[inline(always)] #[doc(hidden)] pub fn needs_promoted_scope_check(&self) -> bool { self.frame_enabled && !self.needs_retry && (self.rigid.motion || self.rigid.offset_motion || !self.promoted_live_rects.is_empty() || !self.rigid.promoted.is_empty()) }
     #[inline] #[doc(hidden)] pub fn active_rigid_sid(&self) -> Option<u16> { if self.rigid.scopes.is_empty() || self.active_stack.is_empty() { return None; } self.active_stack.iter().rev().find_map(|&(_, s)| self.entries.get(usize::from(s)).is_some_and(|e| e.is_rigid_translate()).then_some(s)) }
     #[inline] #[doc(hidden)] pub fn rigid_has_axis_residual(&self, rsid: u16, axis: usize, scale: f32) -> bool { let Some(e) = self.entries.get(usize::from(rsid)) else { return false; }; let (dpx, dpt) = (f64::from(self.rigid.delta_px_of(rsid)[axis]), e.offset_pt[axis] * f64::from(scale)); !(dpx.is_finite() && dpt.is_finite() && (dpx - dpt).abs() <= 1e-4) }
     #[inline(always)] #[doc(hidden)] pub fn has_live_rect_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_live_rect()) }
@@ -499,6 +499,10 @@ impl SpatialTree {
         self.active_stack.truncate(pos);
         self.pretagged = (0, 0..0);
     }
+    /// Whether the innermost open scope moves by node `i`'s own `prop::OFFSET`.
+    #[inline(always)] #[doc(hidden)] pub fn is_offset_scope_owner(&self, i: usize) -> bool {
+        !self.rigid.scopes.is_empty() && self.active_stack.last().is_some_and(|&(o, s)| o == i && self.entries.get(usize::from(s)).is_some_and(|e| e.by_offset))
+    }
     /// Records every currently open scrollport in `spilled_nodes` and requests a retry pass.
     #[doc(hidden)] pub fn mark_active_spilled(&mut self) {
         let mut added = false;
@@ -567,7 +571,7 @@ impl SpatialTree {
             let pad = |span: f32, on: bool| if on { (span * 0.5).max(32.0 * scale).min(2048.0 * scale) } else { 0.0 };
             let is_rigid = entry.is_rigid_translate();
             let preserve_x = entry.is_container() && !entry.anc_scroll[0];
-            let preserve_y = is_rigid && !entry.anc_scroll[1] && entry.offset_pt[1] != 0.0;
+            let preserve_y = is_rigid && !entry.anc_scroll[1] && (entry.by_offset || entry.offset_pt[1] != 0.0);
             let (px, py) = (pad(vw[2] - vw[0], entry.anc_scroll[0]), if preserve_y { 512.0 * scale } else { pad(vw[3] - vw[1], entry.anc_scroll[1]) });
             let max_rigid_w = (self.frame_vp[2] - self.frame_vp[0]).max(0.0) + 1024.0 * scale;
             let x_overhang = if is_rigid { max_rigid_w } else if preserve_x && p_idx != 0 && parent.is_rigid_translate() { (parent.populated_local_rect[2] - parent.populated_local_rect[0]).max(1024.0 * scale) } else if preserve_x { 1024.0 * scale } else { px * 3.0 };

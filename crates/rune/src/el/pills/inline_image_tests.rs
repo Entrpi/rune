@@ -483,7 +483,8 @@ fn gliding_and_scaled_inline_images_stay_unsnapped() {
     for _ in 0..30 {
         glide_rt.frame(1.0 / 120.0);
         if let Some(q) = glide_rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Image))
-            && (q.rect[0] - q.rect[0].round()).abs() > 1e-3
+            && let x = q.rect[0] + glide_rt.spatial_nodes().get(usize::from(q.spatial_id())).map_or(0.0, |n| n.offset[0])
+            && (x - x.round()).abs() > 1e-3
         {
             saw_fractional_x = true;
             break;
