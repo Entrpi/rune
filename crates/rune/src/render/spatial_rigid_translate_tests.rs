@@ -647,3 +647,49 @@ fn rigid_reconcile_moving_active_parent_and_scratch_rest_cleanup() {
     assert_eq!(sp.rigid.from_scene_scratch.capacity(), 0);
     assert!(sp.heap_bytes() < with_scratch);
 }
+
+/// A pane that slides as one piece still does after an edit scattered its rows' slots, or some
+/// other part's.
+#[test]
+fn a_sliding_pane_keeps_its_scope_after_edits() {
+    struct State { w: Live<f32>, rows: Vec<usize>, note: bool }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = s.rows.iter().map(|&i| el().key(format!("r{i}")).size(176.0, 16.0).shrink_by(0.0).fill(palette(i)).child(el().absolute(4.0 + i as f32, 4.0).size(20.0, 8.0).fill(rgb(1.0, 1.0, 1.0))));
+        let pane = col().key("pane").size(200.0, 200.0).shrink_by(0.0).fill(rgb(0.12, 0.14, 0.18)).children(rows);
+        let region = el().key("region").w(40.0).min_w(0.0).h_full().shrink_by(0.0).live_width(&s.w).clip_soft(0.0).motion_snaps().child(pane);
+        let note = s.note.then(|| el().key("note").absolute(4.0, 4.0).size(30.0, 10.0).fill(rgb(1.0, 0.4, 0.4)).child(el().size(5.0, 5.0).fill(rgb(1.0, 1.0, 1.0))));
+        row().size(400.0, 200.0).fill(rgb(0.05, 0.06, 0.08))
+            .child(el().key("main").grow(1.0).min_w(0.0).h_full().fill(rgb(0.08, 0.09, 0.12)).children(note))
+            .child(region)
+    }
+    let mk = |en: bool| with_spatial_nodes_enabled(en, || {
+        let mut rt = Runtime::new(State { w: Live::new(40.0), rows: (0..6).collect(), note: false }, view, (400.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    });
+    type Edit = fn(&mut State);
+    let all: [(&str, &[Edit]); 7] = [
+        ("nothing", &[]), ("add last", &[|s| s.rows.push(6)]), ("add first", &[|s| s.rows.insert(0, 7)]), ("remove", &[|s| { s.rows.remove(3); }]),
+        ("swap", &[|s| s.rows.swap(1, 4)]), ("elsewhere", &[|s| s.note = true]), ("elsewhere gone", &[|s| s.note = true, |s| s.note = false]),
+    ];
+    let mut closed = Vec::new();
+    for (name, edits) in all {
+        let (mut off, mut on) = (mk(false), mk(true));
+        for (en, rt) in [(false, &mut off), (true, &mut on)] {
+            with_spatial_nodes_enabled(en, || {
+                for edit in edits { rt.update(|s, tx| { tx.instant(); edit(s); }); }
+                for _ in 0..130 { rt.frame(1.0 / 60.0); }
+            });
+        }
+        let mut open = 0;
+        for w in [87.3f32, 131.7, 164.6, 189.2, 200.0, 171.1] {
+            for (en, rt) in [(false, &mut off), (true, &mut on)] { with_spatial_nodes_enabled(en, || { rt.state.w.set(w); rt.frame(1.0 / 60.0); }); }
+            open += rigid_entries(&on);
+            assert_pixels_eq(&render_cpu(&on, 400, 200), &render_cpu(&off, 400, 200), 400, &format!("{name} w={w}"));
+        }
+        println!("pane {name:15}: scope open {open} of 6 frames");
+        if open < 5 { closed.push(name); }
+    }
+    assert!(closed.is_empty(), "the pane lost its scope after: {closed:?}");
+}

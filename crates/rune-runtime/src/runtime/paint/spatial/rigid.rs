@@ -108,6 +108,9 @@ impl SpatialRigidChild {
     #[doc(hidden)] pub prev_scopes: Vec<SpatialRigidScope>,
     #[doc(hidden)] pub children: Vec<SpatialRigidChild>,
     #[doc(hidden)] pub prev_children: Vec<SpatialRigidChild>,
+    /// For scopes over scattered slots: each slot's place in `children` / `prev_children`, plus one.
+    #[doc(hidden)] pub child_at: Vec<u32>,
+    #[doc(hidden)] pub prev_child_at: Vec<u32>,
     #[doc(hidden)] pub from_scene_scratch: Vec<u32>,
     layout_gen: u64,
     layout_gen_set: bool,
@@ -128,6 +131,20 @@ impl SpatialRigidState {
             || !self.prev_scopes.is_empty()
             || !self.children.is_empty()
             || !self.prev_children.is_empty()
+    }
+
+    /// The baseline last frame's scope `pr` kept for the descendant in `slot`. The caller checks
+    /// its `node_id`.
+    #[inline]
+    #[doc(hidden)] pub fn prev_child(&self, pr: &SpatialRigidScope, slot: usize) -> Option<&SpatialRigidChild> {
+        let (start, len) = (pr.children_start as usize, pr.children_len as usize);
+        if len + 1 != pr.subtree_len { return None; }
+        let rel = if pr.dense_preorder {
+            slot.checked_sub(pr.node_idx + 1)?
+        } else {
+            (*self.prev_child_at.get(slot)? as usize).checked_sub(start + 1)?
+        };
+        if rel < len { self.prev_children.get(start + rel) } else { None }
     }
 
     #[inline(always)]
@@ -207,6 +224,7 @@ impl SpatialRigidState {
         if prev_had_spatial && !self.scopes.is_empty() {
             swap(&mut self.prev_scopes, &mut self.scopes);
             swap(&mut self.prev_children, &mut self.children);
+            swap(&mut self.prev_child_at, &mut self.child_at);
         } else {
             self.prev_scopes.clear();
             self.prev_children.clear();
@@ -226,6 +244,8 @@ impl SpatialRigidState {
         self.prev_scopes.clear();
         self.children.clear();
         self.prev_children.clear();
+        self.child_at.clear();
+        self.prev_child_at.clear();
         self.from_scene_scratch.clear();
         self.prev_had_layer_effects = false;
         self.motion = false;
@@ -242,6 +262,8 @@ impl SpatialRigidState {
             + vb(&self.prev_scopes)
             + vb(&self.children)
             + vb(&self.prev_children)
+            + vb(&self.child_at)
+            + vb(&self.prev_child_at)
             + vb(&self.from_scene_scratch)
     }
 
