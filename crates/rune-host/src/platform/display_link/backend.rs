@@ -14,7 +14,7 @@ use rune_objc::core_video::{
 };
 use winit::window::Window;
 
-use super::callback::Callback;
+use super::callback::{Callback, Tick};
 use super::timing::{cv_period_ns, nominal_period_ns, target_time};
 use crate::platform::display_link_machine::{ThermalState, tick_is_fresh_for_scroll};
 use crate::platform::promotion::{
@@ -25,8 +25,8 @@ use crate::platform::promotion::{
 use crate::time::Instant;
 
 #[doc(hidden)] pub enum NativeBackend {
-    /// macOS 14+: single main-run-loop `NSView` `CADisplayLink` driving frame pacing and
-    /// `CAFrameRateRange` ProMotion votes without a `CVDisplayLink` thread.
+    /// macOS 14+: one `NSView` `CADisplayLink` driving frame pacing and `CAFrameRateRange`
+    /// ProMotion votes, serviced by the thread all windows share.
     Ca(CaDisplayLink),
     /// macOS 12–13 (or headless views without `NSView`): background-thread `CVDisplayLink`
     /// fallback paired with `PromotionHint`.
@@ -202,9 +202,7 @@ unsafe extern "C-unwind" fn tick(
 ) -> CVReturn {
     // SAFETY: CoreVideo borrows the boxed context until DisplayLink::drop stops the link.
     let callback = unsafe { &*context.cast::<Callback>() };
-    if callback.is_stopped() {
-        return 0;
-    }
+    let Some(began) = callback.begin_tick() else { return 0 };
     // SAFETY: CoreVideo provides a valid timestamp for this callback invocation.
     let output = unsafe { output.as_ref() };
     if let Some(ns) = cv_period_ns(output.videoRefreshPeriod, output.videoTimeScale) {
@@ -222,7 +220,7 @@ unsafe extern "C-unwind" fn tick(
     // Coalesce a backed-up event loop; missed refreshes never become a catch-up burst.
     // Never call Window::request_redraw here: winit synchronously waits on the main
     // thread on macOS, which can itself be waiting in CVDisplayLinkStop.
-    if callback.on_tick(target, host_now) {
+    if callback.record_tick(began, Tick { target, fired_at: host_now, ..Tick::default() }) {
         (callback.wake)();
     }
     0
@@ -234,24 +232,15 @@ unsafe extern "C-unwind" fn tick(
     target_timestamp: f64,
     duration: f64,
 ) {
-    if callback.is_stopped() {
-        return;
-    }
+    let Some(began) = callback.begin_tick() else { return };
     if let Some(ns) = ca_period_ns(timestamp, target_timestamp, duration) {
         callback.period_ns.store(ns, Ordering::Relaxed);
     }
-    callback.actual_period_ns.store(
-        ca_actual_interval_ns(timestamp, target_timestamp).unwrap_or(0),
-        Ordering::Relaxed,
-    );
     let media_now = current_media_time();
-    let target_lagged = target_timestamp.is_finite()
+    let lagged = target_timestamp.is_finite()
         && target_timestamp > 0.0
         && media_now.is_finite()
         && target_timestamp <= media_now;
-    callback
-        .target_lagged
-        .store(target_lagged, Ordering::Relaxed);
     let fallback_ns = callback.period_ns.load(Ordering::Relaxed);
     let target_secs = resolve_ca_target_secs(
         target_timestamp,
@@ -270,7 +259,8 @@ unsafe extern "C-unwind" fn tick(
     } else {
         0
     };
-    if callback.on_tick(target_bits, fired_bits) {
+    let interval_ns = ca_actual_interval_ns(timestamp, target_timestamp).unwrap_or(0);
+    if callback.record_tick(began, Tick { target: target_bits, fired_at: fired_bits, interval_ns, lagged }) {
         (callback.wake)();
     }
 }

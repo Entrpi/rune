@@ -7,7 +7,7 @@ use std::time::Duration;
 use rune_objc::core_video::{CVTime, CVTimeFlags};
 
 use super::backend::{create_cv_link, detach_cv_link, host_clock_frequency, on_ca_tick};
-use super::callback::Callback;
+use super::callback::{Callback, Tick};
 use super::timing::{millihertz_period_ns, nominal_period_ns, target_time};
 use super::{LAST_FAILURE, failure, pacing};
 
@@ -370,7 +370,7 @@ fn pause_stopped_preserves_unclaimed_fresh_target_across_ca_coast() {
     cb.arm_active();
     on_ca_tick(&cb, 70.0, 70.0 + p120, p120);
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
-    let (target_bits, fired_bits, consumed) = cb.take_target_seq();
+    let (target_bits, fired_bits, consumed) = take_seq(&cb);
     assert_eq!(f64::from_bits(target_bits), 70.0 + p120);
     assert!(f64::from_bits(fired_bits) > 0.0);
     let (seq, prev) = consumed.expect("tick was consumed");
@@ -387,7 +387,7 @@ fn pause_stopped_preserves_unclaimed_fresh_target_across_ca_coast() {
 
     // Input arriving before scanout resumes active and still recovers the unclaimed fresh target.
     cb.arm_active();
-    let (resumed_target, resumed_fired, resumed_consumed) = cb.take_target_seq();
+    let (resumed_target, resumed_fired, resumed_consumed) = take_seq(&cb);
     assert_eq!(f64::from_bits(resumed_target), 70.0 + p120);
     assert_eq!(resumed_fired, fired_bits);
     assert!(resumed_consumed.is_some());
@@ -396,7 +396,7 @@ fn pause_stopped_preserves_unclaimed_fresh_target_across_ca_coast() {
     cb.unconsume(seq, prev);
     cb.reset();
     cb.arm_active();
-    assert_eq!(cb.take_target_seq(), (0, 0, None));
+    assert_eq!(take_seq(&cb), (0, 0, None));
 }
 
 #[test]
@@ -484,9 +484,9 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
         let hw = Duration::from_nanos(cb.period_ns.load(Ordering::Relaxed));
         assert!((1.0 / hw.as_secs_f64() - 120.0).abs() < 0.01);
 
-        let actual = Duration::from_nanos(cb.take_actual_period_ns().expect("actual period recorded"));
+        let actual = Duration::from_nanos(interval(&cb).expect("actual period recorded"));
         assert!((1.0 / actual.as_secs_f64() - 60.0).abs() < 0.01);
-        assert_eq!(cb.take_actual_period_ns(), None, "second drain must not double-count tick");
+        assert_eq!(interval(&cb), None, "second drain must not double-count tick");
 
         let should_rebuild = wd.observe(
             t0 + Duration::from_millis(u64::from(i) * 16),
@@ -503,12 +503,12 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
     // Hard reset clears any pending actual_period_ns; first 120 Hz tick after rebuild resets backoff.
     on_ca_tick(&cb, 200.0, 200.0 + p60, p120);
     cb.reset();
-    assert_eq!(cb.take_actual_period_ns(), None);
+    assert_eq!(interval(&cb), None);
 
     cb.arm_active();
     on_ca_tick(&cb, 201.0, 201.0 + p120, p120);
     let hw = Duration::from_nanos(cb.period_ns.load(Ordering::Relaxed));
-    let actual = Duration::from_nanos(cb.take_actual_period_ns().expect("healed 120 Hz tick"));
+    let actual = Duration::from_nanos(interval(&cb).expect("healed 120 Hz tick"));
     assert!(!wd.observe(
         t0 + Duration::from_millis(120),
         true,
@@ -523,7 +523,7 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
 
     // Invalid tick cadence yields None and resets an in-progress slow streak.
     on_ca_tick(&cb, 202.0, 202.0 + p60, p120);
-    let actual = Duration::from_nanos(cb.take_actual_period_ns().expect("slow tick"));
+    let actual = Duration::from_nanos(interval(&cb).expect("slow tick"));
     assert!(!wd.observe(
         t0 + Duration::from_millis(140),
         true,
@@ -535,7 +535,7 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
     ));
     assert_eq!(wd.slow_streak(), 1);
     on_ca_tick(&cb, 203.0, 203.0, p120);
-    assert_eq!(cb.take_actual_period_ns(), None);
+    assert_eq!(interval(&cb), None);
     assert!(!wd.observe(
         t0 + Duration::from_millis(156),
         true,
@@ -575,17 +575,17 @@ fn on_ca_tick_sets_and_drains_target_lagged_and_clears_on_reset() {
     let now = current_media_time();
     // Lagged `targetTimestamp <= media_now` arms `target_lagged` once and drains cleanly.
     on_ca_tick(&cb, now - p120 - 0.001, now - 0.001, p120);
-    assert!(cb.take_target_lagged());
-    assert!(!cb.take_target_lagged(), "second drain must not double-count tick");
+    assert!(lagged(&cb));
+    assert!(!lagged(&cb), "second drain must not double-count tick");
 
     // Future `targetTimestamp > media_now` clears `target_lagged`.
     on_ca_tick(&cb, now - 0.001, now + 0.050, p120);
-    assert!(!cb.take_target_lagged());
+    assert!(!lagged(&cb));
 
     // Hard reset clears any pending `target_lagged` flag.
     on_ca_tick(&cb, now - p120 - 0.001, now - 0.001, p120);
     cb.reset();
-    assert!(!cb.take_target_lagged());
+    assert!(!lagged(&cb));
 }
 
 #[test]
@@ -787,4 +787,86 @@ fn resolve_ca_tick_exact_16_period_boundary_and_ancient_phase_alignment() {
                 <= Duration::from_micros(1)
         );
     }
+}
+
+/// Stopping a `CADisplayLink` doesn't wait for a tick already under way on another thread.
+#[test]
+fn a_tick_begun_before_the_link_stopped_never_paces_a_later_frame() {
+    let cb = Callback::new(Arc::new(|| {}), 1.0);
+    cb.arm_active();
+    let late = Tick { target: 7, fired_at: 7, ..Tick::default() };
+    let begun = cb.begin_tick().expect("the link runs");
+    cb.reset();
+    assert!(cb.begin_tick().is_none(), "a stopped link begins no tick");
+    cb.arm_active();
+    cb.record_tick(begun, late);
+    assert_eq!(take_seq(&cb), (0, 0, None));
+
+    // The next one does, also with the late one still unread.
+    let next = cb.begin_tick().expect("the link runs again");
+    cb.record_tick(begun, late);
+    cb.record_tick(next, Tick { target: 8, fired_at: 8, ..late });
+    assert_eq!(cb.take_target(), (8, 8));
+}
+
+fn take_seq(cb: &Callback) -> (u64, u64, Option<(u64, u64)>) {
+    cb.take_tick().map_or((0, 0, None), |(tick, seqs)| (tick.target, tick.fired_at, Some(seqs)))
+}
+
+fn interval(cb: &Callback) -> Option<u64> {
+    cb.take_tick().and_then(|(tick, _)| (tick.interval_ns > 0).then_some(tick.interval_ns))
+}
+
+fn lagged(cb: &Callback) -> bool { cb.take_tick().is_some_and(|(tick, _)| tick.lagged) }
+
+/// A tick given back is still there for the next frame, but was measured already.
+#[test]
+fn a_tick_taken_twice_is_measured_once() {
+    let cb = Callback::new(Arc::new(|| {}), 1.0);
+    cb.arm_active();
+    let tick = Tick { target: 5, fired_at: 4, interval_ns: 3, lagged: true };
+    cb.record_tick(cb.begin_tick().expect("the link runs"), tick);
+    let (taken, (seq, prev)) = cb.take_tick().expect("one tick");
+    assert_eq!(taken, tick);
+    cb.unconsume(seq, prev);
+    assert_eq!(cb.take_tick().map(|(tick, _)| tick), Some(Tick { interval_ns: 0, lagged: false, ..tick }));
+    assert_eq!(cb.take_tick(), None);
+}
+
+/// A link made in place of another must not share what a late tick of the old one writes.
+#[test]
+fn a_rebuilt_link_shares_only_the_refresh_period_and_the_wake() {
+    let old = Callback::new(Arc::new(|| {}), 1.0);
+    old.period_ns.store(123, Ordering::Relaxed);
+    old.arm_active();
+    let new = old.successor();
+    assert_eq!(new.period_ns.load(Ordering::Relaxed), 123);
+    assert!(new.is_stopped());
+    new.arm_active();
+    old.on_tick(7, 7);
+    assert_eq!(new.take_tick(), None);
+}
+
+/// Every field a tick is read with came from that same tick, however the two threads interleave.
+#[test]
+fn a_tick_is_read_whole() {
+    use std::sync::atomic::AtomicBool;
+    let cb = Callback::new(Arc::new(|| {}), 1.0);
+    cb.arm_active();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 1..=400_000u64 {
+                cb.record_tick(cb.begin_tick().expect("the link runs"), Tick { target: i, fired_at: i, interval_ns: i, lagged: i % 2 == 1 });
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut last = 0;
+        while !done.load(Ordering::Acquire) {
+            let Some((tick, _)) = cb.take_tick() else { continue };
+            assert!(tick.target > last, "{tick:?} after {last}");
+            last = tick.target;
+            assert_eq!(tick, Tick { target: last, fired_at: last, interval_ns: last, lagged: last % 2 == 1 });
+        }
+    });
 }

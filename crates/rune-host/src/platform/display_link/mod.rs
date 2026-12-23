@@ -3,9 +3,9 @@
 //! frame after rest, such as the first after a key press: it draws at once (`rested`).
 //!
 //! On macOS 14+ (runtime-checked via `-[NSView respondsToSelector:@selector(displayLinkWithTarget:selector:)]`),
-//! frame pacing and ProMotion `CAFrameRateRange` hints are unified onto a single main-run-loop
-//! `NSView` `CADisplayLink` (`NSRunLoopCommonModes`), avoiding both a background `CVDisplayLink`
-//! thread and a duplicate second link. On macOS 12–13 or views without an `NSView`, `CVDisplayLink`
+//! frame pacing and ProMotion `CAFrameRateRange` hints are unified onto a single `NSView`
+//! `CADisplayLink`, avoiding a duplicate second link. One thread services the links of all windows
+//! and only wakes the main thread (`promotion::native::link_thread`). On macOS 12–13 or views without an `NSView`, `CVDisplayLink`
 //! remains the runtime fallback.
 //!
 //! When a visible window settles idle after presenting, macOS 14+ `CADisplayLink` pauses
@@ -67,8 +67,9 @@ static NEXT_DISPLAY_LINK_ID: AtomicU64 = AtomicU64::new(1);
     #[doc(hidden)] pub id: u64,
     #[doc(hidden)] pub observers: Option<DisplayWakeObserver>,
     #[doc(hidden)] pub backend: Option<NativeBackend>,
-    // Stable heap allocation; `CVDisplayLink` is always stopped, callback-detached, and dropped
-    // before `callback` is freed, and `CaDisplayLinkTarget` shares only this atomic-only `Arc`.
+    // Stable heap allocation, one per native link; `CVDisplayLink` is always stopped,
+    // callback-detached, and dropped before `callback` is freed, and `CaDisplayLinkTarget` shares
+    // only this atomic-only `Arc`.
     #[doc(hidden)] pub callback: Arc<Callback>,
     #[doc(hidden)] pub wake_signal: Arc<WakeSignal>,
     #[doc(hidden)] pub attachment: AttachmentState,
@@ -369,6 +370,7 @@ impl DisplayLink {
         let Some(restart) = create_restart else {
             return self.attachment.is_attached();
         };
+        self.callback = Arc::new(self.callback.successor());
         match create_backend(window, &self.callback) {
             Ok(new_backend) => {
                 self.backend = Some(new_backend);

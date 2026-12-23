@@ -314,7 +314,7 @@ impl DisplayLinkCore {
     }
 
     /// Pauses an active or coasting link immediately (`LinkEvent::CoastImmediate`) for backends
-    /// whose hardware link pauses and resumes synchronously on the main run loop (macOS 14+
+    /// whose hardware link pauses and resumes at once, without a thread to start (macOS 14+
     /// `CADisplayLink`), preserving pacing history (`last_tick`, `precise_scroll_until`, `drain`,
     /// `urgent`) without arming `KEEP_ALIVE` coasting ticks. Clears `vsync_anchor` on
     /// variable-refresh screens.

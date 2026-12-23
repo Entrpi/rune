@@ -1,0 +1,1 @@
+- macOS: a window on a 120 Hz screen animates at 120 with a 60 Hz external as the main display. macOS holds a display link that the main thread services to the main display's rate, so one thread now services the links of all windows.

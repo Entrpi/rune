@@ -1,10 +1,10 @@
 //! macOS 14+ unified `NSView` `CADisplayLink` adapter and ProMotion `CAFrameRateRange` policy.
 //!
 //! On macOS 14+ (runtime-checked via `-[NSView respondsToSelector:@selector(displayLinkWithTarget:selector:)]`),
-//! [`CaDisplayLink`] attaches a single `CADisplayLink` on `NSRunLoop.mainRunLoop` in
-//! `NSRunLoopCommonModes` to drive BOTH frame pacing (via `timestamp` / `targetTimestamp` /
+//! [`CaDisplayLink`] attaches a single `CADisplayLink`, serviced by the one thread that serves every
+//! window (`native::link_thread`, which says why not the main thread), to drive BOTH frame pacing (via `timestamp` / `targetTimestamp` /
 //! `duration` on the `CACurrentMediaTime` clock) AND ProMotion `preferredFrameRateRange` votes,
-//! eliminating the background `CVDisplayLink` thread and duplicate second link on 120 Hz panels.
+//! without a `CVDisplayLink` or a duplicate second link on 120 Hz panels.
 //!
 //! When an active unified link is uncapped at `<= 60.5 Hz` (60 Hz panels) or capped in the 60 Hz
 //! band (Low Power Mode, `ThermalState::Fair` unsteered, or `ThermalState::Serious` steered),
@@ -13,7 +13,7 @@
 //! `unfocused_fps`, `ThermalState::Serious` 30 Hz ambient, or `ThermalState::Critical` 30 Hz
 //! steered / 20 Hz ambient) — even on 60 Hz panels — `preferredFrameRateRange` votes a bounded
 //! sub-60 Hz range so QuartzCore delivers ticks at the capped cadence in hardware instead of waking
-//! `NSRunLoop.mainRunLoop` at 60/120 Hz. Pausing (`paused = true`) stops ticks and votes immediately
+//! the main thread at 60/120 Hz. Pausing (`paused = true`) stops ticks and votes immediately
 //! on settle, and `invalidate()` detaches from the run loop and releases `CADisplayLink`'s strong
 //! retain on its target so no retain cycle forms.
 //!
@@ -486,7 +486,7 @@ impl CaLinkState {
 /// `ambient_fps`, `unfocused_fps`, `ThermalState::Serious` 30 Hz ambient, or
 /// `ThermalState::Critical` 30 Hz steered / 20 Hz ambient — even on 60 Hz displays), returns a
 /// bounded sub-60 Hz range (`1.0 <= minimum <= preferred <= maximum <= refresh_hz as f32`) so
-/// QuartzCore paces `CADisplayLink` in hardware instead of waking the main run loop at 60/120 Hz.
+/// QuartzCore paces `CADisplayLink` in hardware instead of waking the main thread at 60/120 Hz.
 #[doc(hidden)] pub fn compute_promotion_range(
     refresh_hz: f64,
     active: bool,

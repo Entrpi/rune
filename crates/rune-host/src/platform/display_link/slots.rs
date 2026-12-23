@@ -298,12 +298,9 @@ impl DisplayLink {
             );
             return (Opportunity::Now, false);
         }
-        let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
-        let actual_period_ns = consumed
-            .is_some()
-            .then(|| self.callback.take_actual_period_ns())
-            .flatten();
-        let target_lagged = consumed.is_some() && self.callback.take_target_lagged();
+        let (tick, consumed) = self.callback.take_tick().map_or_else(Default::default, |(tick, seqs)| (tick, Some(seqs)));
+        let (raw_target, raw_fired, target_lagged) = (tick.target, tick.fired_at, tick.lagged);
+        let actual_period_ns = (tick.interval_ns > 0).then_some(tick.interval_ns);
         let reclaimed_interval = self.unclaimed_tick_interval.take();
         let claimed_interval = if let Some((seq, _)) = consumed {
             actual_period_ns
@@ -432,9 +429,9 @@ impl DisplayLink {
         }
     }
 
-    /// On macOS 14+ (`CADisplayLink` on `NSRunLoop.mainRunLoop`), pauses immediately so settling
-    /// idle produces zero main-thread coasting wakeups and drops any ProMotion vote at once
-    /// (`setPaused:` is an in-process run-loop toggle without `CVDisplayLink` thread-start latency).
+    /// On macOS 14+ (`CADisplayLink`), pauses immediately so settling idle produces zero coasting
+    /// wakeups and drops any ProMotion vote at once (`setPaused:` is an in-process toggle without
+    /// `CVDisplayLink` thread-start latency). A tick already under way may wake it once more.
     ///
     /// On macOS 12–13 (`CVDisplayLink`), keeps the background thread coasting briefly (~150 ms)
     /// with zero draws and zero presents while dropping any ProMotion vote immediately. A stopped

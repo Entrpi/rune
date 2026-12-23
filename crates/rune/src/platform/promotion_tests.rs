@@ -711,6 +711,14 @@ mod test_mocks {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(super) enum MockOp { Paused(bool), Range(FrameRateRange) }
 
+    /// What became of a link: which thread added it, if to its own run loop in the common modes, and
+    /// when it was invalidated.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum MockLife { AddedOn(String), AddedElsewhere, Invalidated }
+
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" { static NSRunLoopCommonModes: *const AnyObject; }
+
     #[derive(Default)]
     pub(super) struct MockLinkRecorder {
         pub(super) timestamp_bits: AtomicU64,
@@ -720,6 +728,7 @@ mod test_mocks {
         pub(super) range_writes: Mutex<Vec<FrameRateRange>>,
         pub(super) ops: Mutex<Vec<MockOp>>,
         pub(super) invalidations: AtomicUsize,
+        pub(super) life: Mutex<Vec<MockLife>>,
         retained_target: AtomicPtr<AnyObject>,
     }
 
@@ -776,7 +785,17 @@ mod test_mocks {
         // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
         let rec = unsafe { link_rec(this) };
         rec.invalidations.fetch_add(1, Ordering::SeqCst);
+        crate::sync::lock_unpoisoned(&rec.life).push(MockLife::Invalidated);
         rec.release_target();
+    }
+    unsafe extern "C-unwind" fn link_add(this: *mut AnyObject, _: Sel, run_loop: *mut AnyObject, mode: *mut AnyObject) {
+        // SAFETY: live `RuneTestMockCaDisplayLink` receiver.
+        let rec = unsafe { link_rec(this) };
+        // SAFETY: a Foundation getter for the calling thread, and an immutable exported constant.
+        let (own, common) = unsafe { let own: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop]; (own, NSRunLoopCommonModes) };
+        let thread = std::thread::current().name().unwrap_or_default().to_owned();
+        let ticks = run_loop == own && mode.cast_const() == common;
+        crate::sync::lock_unpoisoned(&rec.life).push(if ticks { MockLife::AddedOn(thread) } else { MockLife::AddedElsewhere });
     }
 
     impl MockDisplayLink {
@@ -791,6 +810,7 @@ mod test_mocks {
                     assert!(b.add_method(sel!(setPaused:), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, BOOL), Imp>(link_set_paused), SET_PAUSED_ENC));
                     assert!(b.add_method(sel!(setPreferredFrameRateRange:), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, FrameRateRange), Imp>(link_set_range), c"v@:{CAFrameRateRange=fff}"));
                     assert!(b.add_method(sel!(invalidate), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(link_invalidate), c"v@:"));
+                    assert!(b.add_method(sel!(addToRunLoop:forMode:), mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject), Imp>(link_add), c"v@:@@"));
                 }
             });
             alloc_with_ivars(cls, rec)
@@ -990,4 +1010,49 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
         1,
         "CaDisplayLinkTarget and closure must deallocate with zero retain cycles after invalidate",
     );
+}
+
+/// A link the main run loop services ticks at the main display's rate, not its own screen's.
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(unsafe_code)]
+fn one_thread_services_every_link_and_keeps_none_that_was_invalidated() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use test_mocks::{MockLife, MockLinkRecorder, MockViewSupported};
+    use crate::sync::lock_unpoisoned;
+
+    let serviced = || {
+        let rec = Arc::new(MockLinkRecorder::default());
+        let view = MockViewSupported::new(Arc::clone(&rec), false);
+        // SAFETY: `view` is a live mock NSObject responding to `displayLinkWithTarget:selector:`.
+        let ca = unsafe { super::CaDisplayLink::attach_to_object(&view, None, 0, |_, _, _| {}) }.expect("mock link");
+        assert!(ca.service());
+        (rec, ca)
+    };
+    let added = |rec: &MockLinkRecorder| {
+        for _ in 0..2_000 {
+            if let Some(MockLife::AddedOn(thread)) = lock_unpoisoned(&rec.life).first() { return thread.clone(); }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the link was never added to a run loop");
+    };
+
+    let (kept, _first) = serviced();
+    assert_eq!(added(&kept), "rune-display-link");
+
+    // Dropped before, while and after the thread takes them.
+    let dropped: Vec<_> = (0..200).map(|i| {
+        let (rec, ca) = serviced();
+        if i % 3 == 0 { std::thread::sleep(Duration::from_micros(i)); }
+        drop(ca);
+        rec
+    }).collect();
+    let (last, _last) = serviced();
+    assert_eq!(added(&last), "rune-display-link", "links are taken in order, so all before it were too");
+    for rec in dropped {
+        let life = lock_unpoisoned(&rec.life);
+        assert_eq!(life.last(), Some(&MockLife::Invalidated), "left on the run loop: {life:?}");
+    }
+    assert_eq!(kept.invalidations.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

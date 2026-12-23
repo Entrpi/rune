@@ -15,6 +15,8 @@ use rune_objc::{
 };
 use winit::window::Window;
 
+mod link_thread;
+
 use super::{
     CaLinkState, FrameRateRange, PromotionEffect, PromotionEvent, PromotionState, step,
 };
@@ -56,7 +58,7 @@ fn add_link_to_main_run_loop(link: &AnyObject) -> bool {
 }
 
 fn invalidate_raw_link(link: &AnyObject) {
-    // SAFETY: invalidating detaches `CADisplayLink` from `NSRunLoop.mainRunLoop` and breaks
+    // SAFETY: may be sent from any thread; detaches `CADisplayLink` from its run loop and breaks
     // its strong retain on its target.
     unsafe { let _: () = msg_send![link, invalidate]; }
 }
@@ -90,7 +92,7 @@ unsafe extern "C-unwind" fn ca_target_on_display_link(
     let (timestamp, target_timestamp, duration) = if link.is_null() {
         (0.0, 0.0, 0.0)
     } else {
-        // SAFETY: `CADisplayLink` passes a live `CADisplayLink *` on the main thread;
+        // SAFETY: `CADisplayLink` passes a live `CADisplayLink *` on the thread that services it;
         // `timestamp`, `targetTimestamp`, and `duration` are `CFTimeInterval` (`f64`)
         // readonly properties on macOS 14+ QuartzCore `CADisplayLink`.
         unsafe {
@@ -126,7 +128,7 @@ unsafe extern "C-unwind" fn ca_target_dealloc(this: *mut AnyObject, _cmd: Sel) {
     }
 }
 
-/// Allocates a main-run-loop `CADisplayLink` target holding only an atomic `alive` gate and
+/// Allocates a `CADisplayLink` target holding only an atomic `alive` gate and
 /// lock-free tick callback (zero references to `NSView`, `NSWindow`, `CADisplayLink`, or
 /// `DisplayLink`) so `CADisplayLink`'s strong retain on its target cannot form a retain cycle.
 fn new_ca_target(alive: Arc<AtomicBool>, on_tick: CaTickFn) -> Retained<AnyObject> {
@@ -175,8 +177,8 @@ fn new_ca_target(alive: Arc<AtomicBool>, on_tick: CaTickFn) -> Retained<AnyObjec
     target
 }
 
-/// Unified macOS 14+ `NSView` `CADisplayLink` driving BOTH main-run-loop frame pacing AND
-/// `CAFrameRateRange` ProMotion voting without creating a background `CVDisplayLink` thread.
+/// Unified macOS 14+ `NSView` `CADisplayLink` driving BOTH frame pacing AND `CAFrameRateRange`
+/// ProMotion voting. The [`link_thread`] services it; everything else happens on the main thread.
 #[doc(hidden)] pub struct CaDisplayLink {
     view: Option<Weak<NSView>>,
     view_ptr: usize,
@@ -188,8 +190,7 @@ fn new_ca_target(alive: Arc<AtomicBool>, on_tick: CaTickFn) -> Retained<AnyObjec
 
 impl CaDisplayLink {
     /// Probes macOS 14+ `-[NSView displayLinkWithTarget:selector:]` on `window`'s content view
-    /// and registers a paused `CADisplayLink` on `NSRunLoop.mainRunLoop` in
-    /// `NSRunLoopCommonModes`. Returns `None` on macOS < 14, off the main thread, when no
+    /// and hands a paused `CADisplayLink` to the [`link_thread`]. Returns `None` on macOS < 14, off the main thread, when no
     /// `NSView` exists, or if AppKit/Foundation cannot attach the link so `DisplayLink` falls
     /// back cleanly to `CVDisplayLink`.
     #[doc(hidden)] pub fn new(
@@ -209,7 +210,7 @@ impl CaDisplayLink {
         // SAFETY: `view` is a live main-thread `NSView` verified to respond to
         // `displayLinkWithTarget:selector:` above.
         let mut ca = unsafe { Self::attach_to_object(view_obj, Some(weak_view), view_ptr, on_tick)? };
-        if !ca.add_to_main_run_loop() {
+        if !ca.service() {
             ca.invalidate();
             return None;
         }
@@ -262,8 +263,8 @@ impl CaDisplayLink {
         })
     }
 
-    fn add_to_main_run_loop(&self) -> bool {
-        self.link.as_deref().is_some_and(|link| add_link_to_main_run_loop(link))
+    #[doc(hidden)] pub fn service(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| link_thread::service(link, &self.alive))
     }
 
     /// Whether `window`'s current content view is still the same live `NSView` this link was
@@ -293,8 +294,8 @@ impl CaDisplayLink {
         let Some((range, pause_bracket)) = self.state.plan_range_update(desired) else { return };
         if let Some(link) = &self.link {
             // SAFETY: `link` is a live `CADisplayLink` verified to respond to
-            // `setPreferredFrameRateRange:` when attached; `CADisplayLink.paused` is a standard
-            // main-thread boolean property; `FrameRateRange` matches QuartzCore's
+            // `setPreferredFrameRateRange:` when attached; `CADisplayLink.paused` may be set from
+            // any thread; `FrameRateRange` matches QuartzCore's
             // `{CAFrameRateRange=fff}` C ABI.
             unsafe {
                 if pause_bracket {
@@ -312,13 +313,13 @@ impl CaDisplayLink {
     #[doc(hidden)] pub fn set_paused(&mut self, paused: bool) {
         if !self.state.set_paused(paused) { return; }
         if let Some(link) = &self.link {
-            // SAFETY: `CADisplayLink.paused` is a standard main-thread boolean property.
+            // SAFETY: `CADisplayLink.paused` may be set from any thread.
             unsafe { let (): () = msg_send![&**link, setPaused: objc_bool(paused)]; }
         }
     }
 
-    /// Disarms the target, calls `-[CADisplayLink invalidate]` to detach from
-    /// `NSRunLoop.mainRunLoop` and break `CADisplayLink`'s strong retain on its target, and
+    /// Disarms the target, calls `-[CADisplayLink invalidate]` (safe from any thread) to detach
+    /// from its run loop and break `CADisplayLink`'s strong retain on its target, and
     /// releases both handles. Strictly idempotent.
     #[doc(hidden)] pub fn invalidate(&mut self) {
         self.alive.store(false, Ordering::Release);

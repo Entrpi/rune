@@ -480,6 +480,25 @@ fn notify_present_waiters() {
 
     unsafe extern "C" fn wake_source_perform(_info: *mut c_void) {}
 
+    /// A run loop source that is never released. Once signalled, it calls `perform` on the run
+    /// loop it was added to.
+    pub(crate) fn lasting_source(perform: unsafe extern "C" fn(*mut c_void)) -> Option<NonNull<c_void>> {
+        let mut ctx = CfRunLoopSourceContext {
+            version: 0,
+            info: std::ptr::null_mut(),
+            retain: None,
+            release: None,
+            copy_description: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(perform),
+        };
+        // SAFETY: `ctx` is a valid version-0 `CFRunLoopSourceContext`, which the call copies.
+        NonNull::new(unsafe { CFRunLoopSourceCreate(std::ptr::null(), 0, &raw mut ctx) })
+    }
+
     /// Process-wide `CFRunLoopSource0` registered on the main run loop in
     /// `kCFRunLoopCommonModes`, so signaling it ahead of `CFRunLoopWakeUp` wakes
     /// `-[NSApplication run]` deterministically without waiting for an unrelated OS event.
@@ -497,29 +516,11 @@ fn notify_present_waiters() {
             static SOURCE: OnceLock<Option<MainWakeSource>> = OnceLock::new();
             SOURCE
                 .get_or_init(|| {
-                    let mut ctx = CfRunLoopSourceContext {
-                        version: 0,
-                        info: std::ptr::null_mut(),
-                        retain: None,
-                        release: None,
-                        copy_description: None,
-                        equal: None,
-                        hash: None,
-                        schedule: None,
-                        cancel: None,
-                        perform: Some(wake_source_perform),
-                    };
-                    // SAFETY: `ctx` is a valid version-0 `CFRunLoopSourceContext` with a
-                    // no-op perform callback; `CFRunLoopSourceCreate` copies it and
-                    // `CFRunLoopAddSource` is thread-safe for the process-lifetime main run loop.
-                    let source = unsafe {
-                        let source = CFRunLoopSourceCreate(std::ptr::null(), 0, &raw mut ctx);
-                        if !source.is_null() {
-                            CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-                        }
-                        source
-                    };
-                    NonNull::new(source).map(MainWakeSource)
+                    let source = lasting_source(wake_source_perform)?;
+                    // SAFETY: `source` is live, and `CFRunLoopAddSource` is thread-safe for the
+                    // process-lifetime main run loop.
+                    unsafe { CFRunLoopAddSource(CFRunLoopGetMain(), source.as_ptr(), kCFRunLoopCommonModes) };
+                    Some(MainWakeSource(source))
                 })
                 .as_ref()
                 .map(|s| s.0.as_ptr())
