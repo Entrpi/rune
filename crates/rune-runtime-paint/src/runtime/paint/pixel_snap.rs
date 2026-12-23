@@ -231,6 +231,8 @@ impl RigidSnap {
     /// One bit per [`glide_bit`] of each node in `glides` since its last prune: a node at rest
     /// whose bit is clear has no glide to let go of, so it skips the lookup.
     #[doc(hidden)] pub gliding: u64,
+    /// `glides` as they were before a scope that may close again within the frame.
+    held: Option<(HashMap<NodeId, Glide>, u64)>,
     #[doc(hidden)] pub layers: HashMap<NodeId, Layer>,
     /// Per-scroll-viewport / growth-stack continuous rigid-translation glide tracks.
     rigid_tracks: HashMap<NodeId, rigid::RigidTrack>,
@@ -270,6 +272,7 @@ impl Glides {
         std::mem::swap(&mut self.now, &mut self.prev_now);
         self.now.clear();
         (self.easing, self.settled, self.snapped_y_this_frame) = (false, false, false);
+        self.held = None;
         let frame = self.frame;
         if !self.glides.is_empty() {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
@@ -320,6 +323,15 @@ impl Glides {
             (Some(cur), Some(prev)) => cur.is_settled() && cur.eq_bits(prev),
             _ => false,
         }
+    }
+
+    /// Remembers the glides before a scope opens that may close again within the frame: inside it
+    /// their nodes rest and let go of them.
+    #[doc(hidden)] pub fn hold(&mut self) { self.held = Some((self.glides.clone(), self.gliding)); }
+
+    /// Puts back the glides [`Self::hold`] remembered.
+    #[doc(hidden)] pub fn restore(&mut self) {
+        if let Some((glides, gliding)) = self.held.take() { (self.glides, self.gliding) = (glides, gliding); }
     }
 
     /// Whether `id` currently owns an active per-node pixel-snap glide in `self.glides`.

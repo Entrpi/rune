@@ -667,8 +667,7 @@ pub(super) fn spatial_pixel_bounds(scene: &Scene<'_>, i: &Instance, w: i32, h: i
     if sn0.opacity <= 0.0 || sn0.opacity.is_nan() {
         return [0; 4];
     }
-    let mut shifted = *i;
-    shifted.translate(sn0.offset[0], sn0.offset[1]);
+    let shifted = sn0.place(i);
     let mut b = pixel_bounds(&shifted, w, h);
     if b[2] == 0
         && let Some(fb) = shifted.effect_fallback_rect()

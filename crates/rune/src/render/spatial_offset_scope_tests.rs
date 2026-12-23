@@ -28,6 +28,16 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             });
             back().child(el().clip_y().absolute(11.4, 9.7).size(280.0, 160.0).key("port").child(moved(list.key("moved"))))
         }
+        "many sizes" => {
+            let list = (0..14).fold(col().w_full(), |c, i| c.child(el().key(format!("r{i}")).w_full().h(15.3).child(text(words[i % 4]).font(TextStyle::new(8.0 + i as f32 * 0.7, 400.0)))));
+            back().child(el().absolute(41.1, 40.1).size(280.0, 90.0).key("port").child(moved(list.key("moved"))))
+        }
+        // 40 sizes of 26 letters, each at 16 phases.
+        "too many" => {
+            let list = (0..40).fold(col().w_full(), |c, i| c.child(el().key(format!("r{i}")).w_full().h(4.0).child(text("abcdefghijklmnopqrstuvwxyz").font(TextStyle::new(8.0 + i as f32 * 0.13, 400.0)))));
+            back().child(el().absolute(41.1, 20.1).size(280.0, 160.0).key("port").child(moved(list.key("moved"))))
+        }
+        "one icon" => back().child(moved(el().absolute(41.4, 60.7).size(60.0, 40.0).key("moved").child(el().absolute(3.3, 2.2).child(crate::icon(&TURN, 14.0).color(rgb(1.0, 1.0, 1.0)))).child(el().absolute(25.3, 2.2).size(1.0, 1.0)))),
         "icons" => {
             let list = (0..8).fold(col().w_full(), |c, i| {
                 c.child(el().key(format!("r{i}")).w_full().h(19.3).child(el().absolute(3.3, 2.2).child(crate::icon(&TURN, [14.0, 11.5][i % 2]).color(rgb(0.4, 0.8, 1.0))))
@@ -235,14 +245,31 @@ fn glides(scene: &'static str, mode: OffsetScopes, scales: &[f32]) {
     }
 }
 
-/// Text drawn from masks needs a new one at every quarter pixel, so no scope opens while it glides.
-/// (A row that comes into view may show another quarter than today: at rest the scope painted it.)
+/// The Mac's default text: masks chosen by phase while they paint, against the node picking one.
+fn phased(scales: &[f32], scene: &'static str) {
+    for &scale in scales {
+        for axes in [[0.0, 1.0], [1.0, 0.0], [0.7, 1.0]] {
+            let [moving, _] = run(scene, scale, OffsetScopes::Glide, FontSmoothing::On, axes);
+            assert!(moving.scoped + 2 > moving.frames, "{scene} at {scale}: {} of {} frames scoped", moving.scoped, moving.frames);
+        }
+    }
+}
+macro_rules! phased { ($($name:ident: $scene:expr;)*) => { $(mod $name {
+    use super::*;
+    #[test] fn a() { phased(&[1.0, 1.25], $scene); }
+    #[test] fn b() { phased(&[1.333, 1.5], $scene); }
+    #[test] fn c() { phased(&[1.75, 2.0], $scene); }
+    #[test] fn d() { phased(&[3.0], $scene); }
+})* }; }
+phased! { phased_text: "text in view"; phased_rows: "text rows"; phased_icons: "icons"; }
+
+/// A terminal grid's letters don't carry phases, so it paints as ever while it glides.
 #[test]
-fn masks_paint_as_ever() {
-    for scene in ["text rows", "icons", "grid"] { for scale in [1.0, 1.5, 2.0] {
-        let [moving, _] = run(scene, scale, OffsetScopes::Glide, FontSmoothing::On, [0.7, 1.0]);
-        assert_eq!(moving.scoped, 0, "{scene} at {scale}");
-    } }
+fn a_grid_paints_as_ever() {
+    for scale in [1.0, 1.5, 2.0] {
+        let [moving, _] = run("grid", scale, OffsetScopes::Glide, FontSmoothing::On, [0.7, 1.0]);
+        assert_eq!((moving.differ, moving.scoped), (0, 0), "at {scale}");
+    }
 }
 
 macro_rules! cases {
@@ -299,6 +326,80 @@ const DRAGGED: [&str; 5] = ["text rows", "boxes", "all in view", "switch", "card
 drags! {
     drag_1: Windfoil, DRAGGED, 1.0 1.1 1.25; drag_2: Windfoil, DRAGGED, 1.333 1.5 1.667; drag_3: Windfoil, DRAGGED, 1.75 1.8; drag_4: Windfoil, DRAGGED, 2.0 3.0;
     drag_on_1: On, ["text rows", "text in view"], 1.0 1.1 1.25 1.333 1.5; drag_on_2: On, ["text rows", "text in view"], 1.667 1.75 1.8 2.0 3.0;
+}
+
+/// Where the icon's ink sits against the offset it follows, and how much ink there is.
+fn ink(rt: &Runtime<State>) -> [f32; 3] {
+    let (px, (w, _)) = (pixels(rt).unwrap(), window(rt.core().env.scale));
+    let (base, mut sum) = (px[..3].iter().map(|v| f32::from(*v)).sum::<f32>(), [0.0f64; 3]);
+    for (i, p) in px.chunks_exact(4).enumerate() {
+        let v = f64::from(p[..3].iter().map(|v| f32::from(*v)).sum::<f32>() - base);
+        for (s, k) in sum.iter_mut().zip([v * (i % w as usize) as f64, v * (i / w as usize) as f64, v]) { *s += k; }
+    }
+    let id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("moved")).unwrap().id;
+    let (o, s) = (rt.core().scene.get(id, rune_motion::prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO), rt.core().env.scale);
+    [(sum[0] / sum[2]) as f32 - o.x * s, (sum[1] / sum[2]) as f32 - o.y * s, sum[2] as f32]
+}
+
+/// How far an icon strays from the path it follows while it glides, and how its ink changes.
+#[test]
+fn icon_path() {
+    for scale in [1.0f32, 1.25, 1.333, 1.5, 1.75, 2.0, 3.0] {
+        let [today, now] = [OffsetScopes::Off, OffsetScopes::Glide].map(|mode| {
+            let mut rt = new("one icon", false, scale, mode, FontSmoothing::On);
+            let still = ink(&rt);
+            let (mut seen, mut last, mut jump, mut scoped_frames) = (vec![still], still, 0.0f32, 0);
+            rt.state.x.set([0.0, -13.0]);
+            for _ in 0..45 { rt.frame(1.0 / 60.0); let now = ink(&rt); jump = jump.max((now[1] - last[1]).abs()).max((now[0] - last[0]).abs()); last = now; seen.push(now); scoped_frames += usize::from(scoped(&rt)); }
+            let span = |k: usize| seen.iter().map(|v| v[k]).fold(f32::MIN, f32::max) - seen.iter().map(|v| v[k]).fold(f32::MAX, f32::min);
+            println!("path {scale:5} {mode:?}: {scoped_frames} scoped; strays {:.3} px across, {:.3} px down; largest jump in one frame {jump:.3} px; ink {:.1}% to {:.1}% of still", span(0), span(1),
+                100.0 * seen.iter().map(|v| v[2]).fold(f32::MAX, f32::min) / still[2], 100.0 * seen.iter().map(|v| v[2]).fold(f32::MIN, f32::max) / still[2]);
+            [span(0), span(1), jump]
+        });
+        assert!(now.iter().zip(&today).all(|(n, t)| n - t < 0.01), "at {scale} it strays {now:?} px, today {today:?}");
+    }
+    set(OffsetScopes::Off);
+}
+
+/// Text needing more phases than a frame may draw paints as ever until they are ready.
+#[test]
+fn phases_wait_their_turn() {
+    for (name, to) in [("down", [0.0, -13.0]), ("both", [-9.0, -13.0])] {
+        let [mut on, mut off] = [OffsetScopes::Glide, OffsetScopes::Off].map(|m| new("many sizes", false, 2.0, m, FontSmoothing::On));
+        let (mut waited, mut opened, mut closed_again, mut most, mut before) = (0, None, 0, 0, on.core().text.atlas.rasterized());
+        for f in 0..40 {
+            step(&mut on, &mut off, OffsetScopes::Glide, |rt| if f == 0 { rt.state.x.set(to); });
+            let now = on.core().text.atlas.rasterized();
+            most = most.max(now - before);
+            before = now;
+            if scoped(&on) { opened.get_or_insert(f); } else {
+                if opened.is_some() { closed_again += 1; } else { waited += 1; }
+                assert!(pixels(&on).unwrap() == pixels(&off).unwrap(), "{name}: frame {f} waits, so it paints as ever");
+            }
+            assert_eq!(placed(&on).len(), placed(&off).len(), "{name}: a letter is missing at frame {f}");
+        }
+        println!("wait {name}: {waited} frames before the scope opened at {opened:?}, closed again {closed_again}, most images drawn in a frame {most}");
+        assert!(opened.is_some() && closed_again == 0);
+    }
+}
+
+/// A group whose phases can't be ready in time stops trying, and paints as ever.
+#[test]
+fn phases_give_up() {
+    let [mut on, mut off] = [OffsetScopes::Glide, OffsetScopes::Off].map(|m| new("too many", false, 2.0, m, FontSmoothing::On));
+    let id = on.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("moved")).unwrap().id;
+    let (mut waits, mut last, mut gave_up) = (0, 0, Vec::new());
+    for f in 0..160 {
+        step(&mut on, &mut off, OffsetScopes::Glide, |rt| if f % 20 == 0 { rt.state.x.set(if f % 40 == 0 { [-9.0, -13.0] } else { [0.0, 0.0] }); });
+        let sp = &on.core().paint.spatial;
+        let now = sp.phase_waits.iter().map(|w| w.1).max().unwrap_or(0);
+        if now != last { waits += 1; }
+        last = now;
+        if sp.is_spilled(id) { gave_up.push(f); }
+        assert!(scoped(&on) || pixels(&on).unwrap() == pixels(&off).unwrap(), "frame {f} paints as ever");
+    }
+    println!("wait too many: waited on {waits} frames, gave up from {:?} to {:?} ({} frames), scope open at the end {}", gave_up.first(), gave_up.last(), gave_up.len(), scoped(&on));
+    assert!(!gave_up.is_empty() && waits <= 50);
 }
 
 /// A list still moves in one scope once its rows, or anything else in the window, have been

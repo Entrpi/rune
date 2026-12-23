@@ -95,7 +95,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             && (!retry || self.paint.spatial.retry_count < MAX_SPATIAL_RETRIES);
         let nodes_gen = self.tree.nodes_gen();
         self.paint.spatial.begin_pass(retry, vp, nodes_gen, allow);
-        if !retry { self.paint.spatial.sync_live_resize_x(self.frame.live_size_springs, self.frame.live_layout_gen); rigid::sync_rigid_frame(self); }
+        if !retry { self.text.begin_phases(); self.paint.spatial.sync_live_resize_x(self.frame.live_size_springs, self.frame.live_layout_gen); rigid::sync_rigid_frame(self); }
     }
 
     #[inline]
@@ -215,7 +215,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let entry = SpatialEntry {
             parent: parent_sid, node_id: self.tree.node(i).id, node_idx: i, kind: SpatialKind::Sticky,
             has_stuck_shadow,
-            snap_int: pe.snap_int, outline_glide: pe.outline_glide, rigid_corr_px: pe.rigid_corr_px,
+            snap_int: pe.snap_int, outline_glide: pe.outline_glide, phases: pe.phases, rigid_corr_px: pe.rigid_corr_px,
             pixel_locked_y: pe.pixel_locked_y, sticky: Some(spec), ..SpatialEntry::IDENTITY
         };
         let Some(sid) = self.paint.spatial.push_entry(entry, s) else { self.spill_active_spatial(); return 1.0; };
@@ -368,6 +368,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             live_leaf::clear_spatial_without_scroll(self);
             return;
         }
+        self.paint.spatial.settle_phase_waits();
         self.paint.spatial.flatten(s);
         crate::runtime::paint::keep::chunks::rebuild_spatial_draw_chunks(self);
         {

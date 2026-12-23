@@ -67,8 +67,7 @@ impl Painter<'_, '_> {
         if sn.opacity <= 0.0 || sn.opacity.is_nan() {
             return;
         }
-        let mut shifted = *raw;
-        shifted.translate(sn.offset[0], sn.offset[1]);
+        let shifted = sn.place(raw);
         let clip = Clip::of_spatial(self.scene.spatial_nodes, sid, &shifted, self.scene.fade_stops);
         match kind {
             Kind::Glyph => self.glyph(&shifted, r, &clip),

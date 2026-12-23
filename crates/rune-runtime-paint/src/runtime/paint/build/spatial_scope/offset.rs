@@ -79,12 +79,20 @@ pub(super) fn node_spills(rt: &RuntimeCore, rs: &SpatialRigidScope, i: usize) ->
         || off(rest.w, now.rect.w, 0.0) || off(rest.h, now.rect.h, 0.0)
 }
 
-fn has_text(rt: &RuntimeCore, i: usize) -> bool {
-    let is = |n: &crate::runtime::types::Node| n.text().is_some() || n.vis.grid.is_some() || n.vis.cold.get().is_some_and(|c| c.icon.is_some());
+fn any_node(rt: &RuntimeCore, i: usize, mut is: impl FnMut(&crate::runtime::types::Node) -> bool) -> bool {
     if is(rt.tree.node(i)) { return true; }
     let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(&rt.tree, i);
     while let Some(j) = sub.next(&rt.tree) { if is(rt.tree.node(j)) { return true; } }
     false
+}
+
+fn has_text(rt: &RuntimeCore, i: usize) -> bool {
+    any_node(rt, i, |n| n.text().is_some() || n.vis.grid.is_some() || n.vis.cold.get().is_some_and(|c| c.icon.is_some()))
+}
+
+/// Whether some text in the subtree draws glyphs that can't carry their glide phases.
+fn has_unphased_text(rt: &RuntimeCore, i: usize) -> bool {
+    any_node(rt, i, |n| n.vis.grid.is_some() || n.text().is_some_and(|t| t.has_glyph_effects() || t.positioned().is_some()))
 }
 
 /// How far the node shifts its subtree (device px), and whether it may sit between pixels.
@@ -170,10 +178,15 @@ fn open_cold(
         return false;
     }
     let target = if moving { rt.scene.store().target(id, prop::OFFSET).unwrap_or(now) } else { now };
-    // Text drawn from masks takes a new one at every quarter pixel, which one scope can't give it.
+    // Once its glyphs carry their phases along an axis they keep them while the scope lasts.
+    let mut phases = rt.paint.spatial.prev_phases(id);
     if moving && !steps && !rt.text.draws_outline_glides() && has_text(rt, i) {
-        rt.paint.spatial.rigid.evict(id);
-        return false;
+        if rt.paint.spatial.phases_wait.contains(&id) { return false; }
+        if rt.host.renderer_kind.is_cpu() || !rt.text.carries_phases() || has_unphased_text(rt, i) {
+            rt.paint.spatial.rigid.evict(id);
+            return false;
+        }
+        phases = [phases[0] || target.x != now.x, phases[1] || target.y != now.y];
     }
     let left_pt = [f64::from(target.x) - f64::from(now.x), f64::from(target.y) - f64::from(now.y)];
     // Its own offset must be all that still moves it.
@@ -239,12 +252,13 @@ fn open_cold(
         Some(k) => SpatialRigidScope { prev_scope_idx: k as u16, children_start: 0, children_len: 0, ..rt.paint.spatial.rigid.prev_scopes[k] },
         None => fresh,
     };
+    if phases != rt.paint.spatial.prev_phases(id) { rt.paint.pixel_snap.or_insert().hold(); }
     let (delta_px, between) = shift_px(rt, id, now, (moving && !steps).then_some(target), s);
     let next_sid = rt.paint.spatial.entries.len().max(1) as u16;
     (scope.sid, scope.delta_pt, scope.delta_px, scope.left_pt) = (next_sid, d, delta_px, left_pt);
     let pe = rt.paint.spatial.entries.get(usize::from(parent_sid)).copied().unwrap_or(SpatialEntry::IDENTITY);
     let entry = SpatialEntry {
-        parent: parent_sid, node_id: id, node_idx: i, kind: SpatialKind::RigidTranslate, by_offset: true,
+        parent: parent_sid, node_id: id, node_idx: i, kind: SpatialKind::RigidTranslate, by_offset: true, phases,
         snap_int: [!between; 2], outline_glide: pe.outline_glide || (between && rt.text.draws_outline_glides()), pixel_locked_y: pe.pixel_locked_y,
         offset_pt: d, local_clip_px: clip_px, own_bounds_px: scope.base_bounds_px, opacity: 1.0, ..SpatialEntry::IDENTITY
     };

@@ -13,7 +13,7 @@ use std::ops::Range;
 
 use rune_el::runtime::rect::intersect;
 use rune_motion::NodeId;
-use rune_paint::{MAX_SPATIAL_NODES, NO_CLIP, SPATIAL_FLAG_EXEMPT_FADE, SpatialNode, pack_clip_radii, pack_fade};
+use rune_paint::{MAX_SPATIAL_NODES, NO_CLIP, SPATIAL_FLAG_EXEMPT_FADE, SPATIAL_FLAG_PHASES, SpatialNode, pack_clip_radii, pack_fade};
 
 mod fade;
 #[doc(hidden)] pub mod rigid;
@@ -105,6 +105,8 @@ impl Drop for SpatialNodesGuard { fn drop(&mut self) { TEST_SPATIAL_NODES.with(|
     #[doc(hidden)] pub has_edge_fade: bool, #[doc(hidden)] pub has_soft_fade: bool,
     #[doc(hidden)] pub has_potential_fade: bool, #[doc(hidden)] pub has_active_growth: bool,
     #[doc(hidden)] pub has_stuck_shadow: bool, #[doc(hidden)] pub by_offset: bool,
+    /// Axes its glyphs carry every glide phase on, for its offset to pick from.
+    #[doc(hidden)] pub phases: [bool; 2],
     #[doc(hidden)] pub snap_int: [bool; 2], #[doc(hidden)] pub outline_glide: bool, #[doc(hidden)] pub max_chain_depth: u8,
     /// Relative translation `[dx, dy]` (points, `f64`), inherited pre-scroll rigid origin (points, `f32`),
     /// snap phase (px, `f64`), and rigid glide corr (px, `f32`).
@@ -125,7 +127,7 @@ impl SpatialEntry {
         parent: 0, node_id: NodeId(0), node_idx: 0, kind: SpatialKind::Scroll, scroll_axes: [false; 2],
         has_scroll_y_state: false, pixel_locked_y: false, anc_scroll: [false; 2], has_edge_fade: false,
         has_soft_fade: false, has_potential_fade: false, has_active_growth: false,
-        has_stuck_shadow: false, by_offset: false,
+        has_stuck_shadow: false, by_offset: false, phases: [false; 2],
         snap_int: [true; 2], outline_glide: false, max_chain_depth: 0, offset_pt: [0.0; 2],
         pre_rigid_pt: [0.0; 2], snap_phase_px: [0.0; 2], rigid_corr_px: [0.0; 2],
         local_clip_px: NO_CLIP, own_bounds_px: NO_CLIP,
@@ -230,11 +232,15 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub parent: u16,
     #[doc(hidden)] pub kind: SpatialKind,
     #[doc(hidden)] pub outline_glide: bool,
+    #[doc(hidden)] pub phases: [bool; 2],
     #[doc(hidden)] pub populated_local_rect: [f32; 4],
     #[doc(hidden)] pub cull_local_rect: [f32; 4],
     #[doc(hidden)] pub offset: [f32; 2], #[doc(hidden)] pub offset_pt: [f32; 2],
     #[doc(hidden)] pub clip: [f32; 4],
 }
+
+/// Frames an offset scope may wait for its glyphs' phases before it stays closed as a spill does.
+const MAX_PHASE_WAITS: u8 = 24;
 
 /// Spill cooldown entry suppressing repeated open-and-retry passes across consecutive commits.
 #[derive(Clone, Copy, Debug)]
@@ -263,6 +269,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub has_layer_effects_in_chunks: bool,
     #[doc(hidden)] pub frame_vp: [f32; 4], #[doc(hidden)] pub frame_enabled: bool,
     #[doc(hidden)] pub prev_had_spatial: bool, #[doc(hidden)] pub live_resize_x: bool,
+    #[doc(hidden)] pub phases_wait: Vec<NodeId>, #[doc(hidden)] pub phase_waits: Vec<(NodeId, u8)>,
     #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8, prev_live_layout_gen: u64,
     #[doc(hidden)] pub pretagged: (u16, Range<usize>),
     #[doc(hidden)] pub prev_nodes: Vec<SpatialNode>, #[doc(hidden)] pub scroll_bg_safe_mask: [u64; 4], clip_in_scroll_mask: [u64; 4], chained_fade_mask: [u64; 4],
@@ -308,6 +315,9 @@ impl SpatialTree {
         true
     }
     #[inline] #[doc(hidden)] pub fn evict_live_rect(&mut self, id: NodeId) { self.promoted_live_rects.retain(|p| p.id != id); }
+    /// The phases the glyphs of `id`'s own scope carried last frame.
+    #[doc(hidden)] pub fn prev_phases(&self, id: NodeId) -> [bool; 2] { self.prev_scopes.iter().find(|p| p.node_id == id && p.kind == SpatialKind::RigidTranslate).map_or([false; 2], |p| p.phases) }
+    #[inline(always)] #[doc(hidden)] pub fn cur_phases(&self) -> [bool; 2] { let s = usize::from(self.cur_sid()); if s == 0 { return [false; 2]; } self.entries.get(s).map_or([false; 2], |e| e.phases) }
     #[inline(always)] #[doc(hidden)] pub fn cur_outline_glide(&self) -> bool { let s = usize::from(self.cur_sid()); s != 0 && self.entries.get(s).is_some_and(|e| e.outline_glide) }
     #[inline(always)] #[doc(hidden)] pub fn is_spilled(&self, id: NodeId) -> bool { self.spilled_nodes.iter().any(|s| s.id == id && s.ttl > 0) }
     #[inline(always)] #[doc(hidden)] pub fn content_hash(&self) -> u64 { if self.nodes.len() > 1 { self.content_hash } else { 0 } }
@@ -409,7 +419,7 @@ impl SpatialTree {
         if cur_sid == 0 { return true; }
         if self.pass_iso_dropped && self.has_chained_fade(cur_sid) { return false; }
         match (self.entries.get(usize::from(cur_sid)), self.prev_scopes.get(usize::from(cur_sid))) {
-            (Some(e), Some(ps)) => ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits),
+            (Some(e), Some(ps)) => ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.phases == e.phases && ps.cull_local_rect.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits),
             _ => false,
         }
     }
@@ -418,7 +428,7 @@ impl SpatialTree {
         let cur_sid = self.cur_sid();
         if cur_sid == 0 || self.needs_retry || (self.pass_iso_dropped && self.has_chained_fade(cur_sid)) || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return None; }
         let (e, ps) = (self.entries.get(usize::from(cur_sid))?, self.prev_scopes.get(usize::from(cur_sid))?);
-        (e.is_scroll() && ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) != e.cull_local_rect.map(f32::to_bits) && bounded_non_empty_cull(ps.cull_local_rect) && bounded_non_empty_cull(e.cull_local_rect)).then_some((ps.cull_local_rect, e.cull_local_rect))
+        (e.is_scroll() && ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.phases == e.phases && ps.cull_local_rect.map(f32::to_bits) != e.cull_local_rect.map(f32::to_bits) && bounded_non_empty_cull(ps.cull_local_rect) && bounded_non_empty_cull(e.cull_local_rect)).then_some((ps.cull_local_rect, e.cull_local_rect))
     }
 
     /// Enables horizontal cull padding for widening vertical-only scrollports during live-size motion.
@@ -435,6 +445,7 @@ impl SpatialTree {
             (0, 0, 0, 0)
         };
         if !retry {
+            self.phases_wait.clear();
             self.prev_scopes.clear();
             (self.retry_count, self.prev_had_spatial, self.pass_iso_dropped) = (0, self.entries.len() > 1, std::mem::take(&mut self.fade_iso_dropped));
             self.prev_nodes.clear();
@@ -445,7 +456,7 @@ impl SpatialTree {
                     let (offset, clip) = nodes.get(sid).map_or(([0.0; 2], NO_CLIP), |n| (n.offset, n.clip));
                     let offset_pt = offsets_pt.get(sid).copied().unwrap_or([0.0; 2]);
                     PrevSpatialScope {
-                        node_id: e.node_id, parent: e.parent, kind: e.kind, outline_glide: e.outline_glide,
+                        node_id: e.node_id, parent: e.parent, kind: e.kind, outline_glide: e.outline_glide, phases: e.phases,
                         populated_local_rect: e.populated_local_rect, cull_local_rect: e.cull_local_rect, offset, offset_pt, clip,
                     }
                 }));
@@ -518,7 +529,34 @@ impl SpatialTree {
         self.pretagged = (0, 0..0);
     }
 
+    /// Closes the offset scope whose glyphs lack some glide phases and paints this frame again
+    /// without it. Unlike a spill it may open next frame, with more of them drawn.
+    #[doc(hidden)] pub fn wait_for_phases(&mut self) {
+        let owner = self.active_rigid_sid().and_then(|s| self.entries.get(usize::from(s))).map(|e| e.node_id);
+        let Some(id) = owner else { return; };
+        let waits = match self.phase_waits.iter_mut().find(|w| w.0 == id) {
+            Some(w) => { w.1 += 1; w.1 }
+            None => { if self.phase_waits.len() >= MAX_PROMOTED_RIGID { self.phase_waits.remove(0); } self.phase_waits.push((id, 1)); 1 }
+        };
+        // More phases than this don't stay in the atlas together, so preparing them has no end.
+        if waits > MAX_PHASE_WAITS { self.phases_ready(id); self.record_spilled(id); }
+        self.phases_wait.push(id);
+        self.needs_retry = true;
+        self.active_stack.clear();
+        self.pretagged = (0, 0..0);
+    }
+
+    /// Forgets how long `id`'s scope waited for its phases.
+    fn phases_ready(&mut self, id: NodeId) { self.phase_waits.retain(|w| w.0 != id); }
+
+    /// Forgets the waits of scopes this frame drew.
+    #[inline] #[doc(hidden)] pub fn settle_phase_waits(&mut self) {
+        if self.phase_waits.is_empty() { return; }
+        for sid in 1..self.entries.len() { if self.entries[sid].phases != [false; 2] { self.phases_ready(self.entries[sid].node_id); } }
+    }
+
     #[doc(hidden)] pub fn clear(&mut self) {
+        self.phases_wait.clear();
         self.begin_pass(true, [0.0; 4], self.spilled_gen, false);
         self.prev_scopes.clear(); self.prev_nodes.clear(); self.prev_node_sid.clear(); self.prev_fade_iso_rects.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear();
         self.promoted_live_rects.clear(); self.rigid.clear();
@@ -710,7 +748,7 @@ impl SpatialTree {
         };
         let mut node = SpatialNode {
             offset, opacity: (p_node.opacity * e.opacity).clamp(0.0, 1.0),
-            meta: (e.flags & SPATIAL_FLAG_EXEMPT_FADE) | (u32::from(fp) << 8), clip, fade,
+            meta: (e.flags & SPATIAL_FLAG_EXEMPT_FADE) | if e.phases == [false; 2] { 0 } else { SPATIAL_FLAG_PHASES } | (u32::from(fp) << 8), clip, fade,
         };
         node.meta = node.effective_meta(); self.nodes[sid] = node; self.offsets_pt[sid] = [w_pt[0] as f32 + 0.0, w_pt[1] as f32 + 0.0];
         let phase_px = if e.is_rigid_translate() { [f64::from(offset[0]) - w_pt[0] * s, f64::from(offset[1]) - w_pt[1] * s] } else { w_phase };
@@ -732,7 +770,7 @@ impl SpatialTree {
         vb(&self.nodes) + vb(&self.offsets_pt) + vb(&self.entries) + vb(&self.active_stack) + vb(&self.prev_scopes)
             + vb(&self.prev_node_sid) + vb(&self.cur_node_sid) + vb(&self.spilled_nodes) + vb(&self.scratch)
             + vb(&self.draw_chunks) + vb(&self.prev_draw_chunks) + vb(&self.prev_draw_chunks_scratch) + vb(&self.prev_nodes)
-            + vb(&self.promoted_live_rects) + vb(&self.live_rects) + vb(&self.live_children) + vb(&self.waiting_nodes) + vb(&self.fade_iso_rects) + vb(&self.prev_fade_iso_rects) + self.rigid.heap_bytes()
+            + vb(&self.promoted_live_rects) + vb(&self.live_rects) + vb(&self.live_children) + vb(&self.waiting_nodes) + vb(&self.fade_iso_rects) + vb(&self.prev_fade_iso_rects) + vb(&self.phases_wait) + vb(&self.phase_waits) + self.rigid.heap_bytes()
     }
 
     /// Trims transient scratch buffers on rest while keeping live `nodes` / `entries` intact.

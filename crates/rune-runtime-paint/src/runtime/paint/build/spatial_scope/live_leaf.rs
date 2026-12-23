@@ -250,7 +250,7 @@ pub(super) fn try_open_spatial_live_rect(
     let pe = rt.paint.spatial.entries.get(usize::from(parent_sid)).copied().unwrap_or(SpatialEntry::IDENTITY);
     let entry = SpatialEntry {
         parent: parent_sid, node_id: id, node_idx: i, kind: SpatialKind::LiveRect,
-        snap_int: [true, true], outline_glide: pe.outline_glide,
+        snap_int: [true, true], outline_glide: pe.outline_glide, phases: pe.phases,
         rigid_corr_px: pe.rigid_corr_px, pixel_locked_y: pe.pixel_locked_y,
         ..SpatialEntry::IDENTITY
     };

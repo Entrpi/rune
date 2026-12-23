@@ -10,6 +10,9 @@ use crate::*;
 /// Positions a device pixel that the glyphs of a gliding box draw at down the screen
 /// ([`TextSystem::set_glide`]): a glyph has at most this many masks for each x phase.
 pub const GLIDE_PHASES: u8 = 4;
+/// Glide phases one frame may draw ahead of use: a group whose letters need more keeps painting
+/// as ordinary text while these many a frame are prepared, instead of drawing them all at once.
+pub const PHASES_A_FRAME: u16 = 512;
 
 /// Owned, run-invariant resting-atlas state hoisted out of per-glyph emission loops
 /// ([`crate::raster::RasterState::prepare_atlas_run`],
@@ -230,6 +233,8 @@ impl crate::raster::RasterState {
                 let Some(font_ref) = resolve_font_ref(&mut font_ref, data, run.font_index) else {
                     return Placed::Other;
                 };
+                let phased = (self.phases != [false; 2] && !direct_write && !windfoil)
+                    .then(|| self.phased_mask(atlas, run.smoothing, face, &font_ref, (key.font, key.index(), key.coords), coords, glyph, font_size, subpx, radius));
                 let (phase_x, shift_y) = (subpx as f32 / coretext_match::PHASES, subpy as f32 / GLIDE_PHASES as f32);
                 #[cfg(target_os = "windows")]
                 let bgr = self.subpixel_order().is_bgr();
@@ -256,7 +261,7 @@ impl crate::raster::RasterState {
                     })
                     .flatten();
                 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
-                let placed = crate::raster::apple_hvgl::is_hvgl_only(&font_ref).then(|| {
+                let placed = (phased.is_none() && crate::raster::apple_hvgl::is_hvgl_only(&font_ref)).then(|| {
                     let smooth = self.apple.resolve().dilate || run.smoothing == FontSmoothing::Windfoil;
                     use crate::raster::apple_hvgl::{HvglRaster, Job, rasterize_alpha};
                     match rasterize_alpha(
@@ -285,7 +290,7 @@ impl crate::raster::RasterState {
                 });
                 #[cfg(not(any(target_os = "windows", all(target_vendor = "apple", not(target_family = "wasm")))))]
                 let placed = None;
-                let placed = match placed {
+                let placed = match phased.or(placed) {
                     Some(p) => p,
                     // Off Windfoil, synthetic bold draws from Skia's stroked outline, through its text gamma.
                     None if face.bold => {
@@ -516,6 +521,107 @@ impl crate::raster::RasterState {
     pub fn set_glide(&mut self, glide: [f32; 2]) {
         self.glide = glide;
     }
+
+    /// Places the glyphs from here on with all their glide phases along the `[x, y]` axes set, one
+    /// image after another in the atlas, for a spatial node's offset to pick from as it draws
+    /// (`SPATIAL_FLAG_PHASES`). Only where [`Self::carries_phases`].
+    pub fn set_phases(&mut self, phases: [bool; 2]) {
+        self.phases = phases;
+    }
+
+    /// Lets a new frame draw its share of phases.
+    pub fn begin_phases(&mut self) {
+        (self.phase_room, self.phases_short) = (PHASES_A_FRAME, false);
+    }
+
+    /// Whether glyphs went without their phases since this was last asked.
+    pub fn take_phases_short(&mut self) -> bool {
+        std::mem::take(&mut self.phases_short)
+    }
+
+    /// Whether glyphs drawn with `smoothing` can carry their glide phases.
+    pub fn carries_phases(&mut self, atlas: &Atlas, smoothing: FontSmoothing) -> bool {
+        smoothing.look().is_none() && !atlas.lcd && !self.direct_write(smoothing)
+    }
+
+    /// One mask per glide phase of a glyph resting at x phase `subpx`, side by side (x) and one
+    /// below the other (y) in boxes of the returned glyph's size.
+    #[allow(clippy::too_many_arguments)]
+    fn phased_mask(
+        &mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, font: &rune_font::FontRef<'_>, key: (u64, u32, u64),
+        coords: &[i16], glyph: u32, ppem: f32, subpx: u8, radius: f64,
+    ) -> Rasterized {
+        let (n, pixel) = (i32::from(GLIDE_PHASES), coretext_match::PHASES as i32);
+        let steps = self.phases.map(|on| if on { n } else { 1 });
+        let count = (steps[0] * steps[1]) as u16;
+        if self.phase_room < count {
+            self.phases_short = true;
+            atlas.note_miss();
+            return Rasterized::Unplaced;
+        }
+        self.phase_room -= count;
+        let mut masks: Vec<Option<(Vec<u8>, rune_svg::Placement)>> = Vec::with_capacity(usize::from(count));
+        for y in 0..steps[1] {
+            for x in 0..steps[0] {
+                let at = i32::from(subpx) + x * (pixel / n);
+                let (phase_x, shift_y) = ((at % pixel) as f32 / coretext_match::PHASES, y as f32 / n as f32);
+                let Ok(mask) = self.coverage(smoothing, face, font, key, coords, glyph, ppem, phase_x, shift_y, radius) else { return Rasterized::Unplaced; };
+                masks.push(mask.map(|(data, p)| (data, rune_svg::Placement { left: p.left + at / pixel, ..p })));
+            }
+        }
+        let mut bounds: Option<[i32; 4]> = None;
+        for (_, p) in masks.iter().flatten() {
+            let b = [p.left, -p.top, p.left + p.width as i32, -p.top + p.height as i32];
+            bounds = Some(bounds.map_or(b, |o| [o[0].min(b[0]), o[1].min(b[1]), o[2].max(b[2]), o[3].max(b[3])]));
+        }
+        let Some([x0, y0, x1, y1]) = bounds else { return Rasterized::Empty; };
+        let (w, h, across) = ((x1 - x0) as usize, (y1 - y0) as usize, steps[0] as usize);
+        let row = w * across;
+        let mut data = vec![0u8; row * h * steps[1] as usize];
+        for (i, mask) in masks.iter().enumerate() {
+            let Some((src, p)) = mask else { continue; };
+            let (cx, cy) = ((i % across) * w + (p.left - x0) as usize, (i / across) * h + (-p.top - y0) as usize);
+            for (r, line) in src.chunks_exact(p.width as usize).enumerate() {
+                let to = (cy + r) * row + cx;
+                data[to..to + line.len()].copy_from_slice(line);
+            }
+        }
+        match atlas.put(row as u32, (data.len() / row) as u32, &data, x0, -y0) {
+            Some(g) => Rasterized::Placed(AtlasGlyph { w: w as u16, h: h as u16, ..g }),
+            None => Rasterized::Unplaced,
+        }
+    }
+
+    /// A glyph's gray coverage off Windfoil and DirectWrite, `None` when it covers nothing.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn coverage(
+        &mut self, smoothing: FontSmoothing, face: &Face, font: &rune_font::FontRef<'_>, key: (u64, u32, u64), coords: &[i16],
+        glyph: u32, ppem: f32, phase_x: f32, shift_y: f32, radius: f64,
+    ) -> Result<Option<(Vec<u8>, rune_svg::Placement)>, ()> {
+        #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+        if crate::raster::apple_hvgl::is_hvgl_only(font) {
+            use crate::raster::apple_hvgl::{HvglRaster, Job, rasterize_alpha};
+            let smooth = self.apple.resolve().dilate || smoothing == FontSmoothing::Windfoil;
+            let job = Job { blob: &face.font.data, index: face.font.index, font, coords, glyph, ppem, phase_x, shift_y, skew: face.skew, bold: face.bold, smooth };
+            return match rasterize_alpha(&mut self.hvgl_faces, &job) {
+                HvglRaster::Bitmap(data, at) => Ok(Some((data, at))),
+                HvglRaster::Empty => Ok(None),
+                HvglRaster::Failed => Err(()),
+            };
+        }
+        let _ = smoothing;
+        if face.bold {
+            return Ok(synthetic_bold::with_mask(font, coords, glyph as u16, ppem, phase_x, shift_y, face.skew, |res| {
+                res.filter(|(data, at)| at.width > 0 && at.height > 0 && data.iter().any(|&c| c != 0)).map(|(data, at)| (data.to_vec(), at))
+            }));
+        }
+        Ok(self.apple.coverage(&macos::smoothing::Job { font, key, coords, glyph: glyph as u16, ppem, phase_x, shift_y, radius, skew: face.skew }))
+    }
+}
+
+/// The glyph key tag bits of masks that carry their glide phases along `phases`.
+pub fn phases_key(phases: [bool; 2]) -> u8 {
+    u8::from(phases[0]) << 3 | u8::from(phases[1]) << 4
 }
 
 /// The glyph key tag of a DirectWrite mask (CoreGraphics' pipelines use the low bits).

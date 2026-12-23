@@ -97,6 +97,18 @@ pub const SPATIAL_FLAG_FRAC_OFFSET: u32 = 1 << 3;
 pub const SPATIAL_FLAG_FRAC_CLIP: u32 = 1 << 4;
 /// [`SpatialNode::meta`] bit: sticky node exempt from its owner's `clip_fade`.
 pub const SPATIAL_FLAG_EXEMPT_FADE: u32 = 1 << 5;
+/// [`SpatialNode::meta`] bit: unscaled atlas glyphs drawn under the node carry their glide phases as
+/// boxes of `rect.zw` texels, and the vertex shader picks one by the quarter pixel of `offset`.
+pub const SPATIAL_FLAG_PHASES: u32 = 1 << 6;
+
+/// The whole pixel and the glide phase (quarters, `0.0..=3.0`) one axis of a [`SPATIAL_FLAG_PHASES`]
+/// node's `offset` puts its glyphs at, as the vertex shaders compute them.
+#[inline]
+pub fn glyph_phase(offset: f32) -> (f32, f32) {
+    let quarters = (offset * 4.0 + 0.5).floor();
+    let whole = (quarters * 0.25).floor();
+    (whole, quarters - whole * 4.0)
+}
 
 /// One flattened entry in the `@group(0) @binding(7)` uniform spatial table (`48 B`, `3 × vec4`,
 /// zero implicit padding).
@@ -132,6 +144,27 @@ impl SpatialNode {
         fade: [0; 4],
     };
 
+    /// `inst` where this node draws it: moved by `offset`, or for a glyph that carries its glide
+    /// phases on the whole pixel and texels `offset` picks, as the vertex shaders place it.
+    #[inline]
+    pub fn place(&self, inst: &crate::Instance) -> crate::Instance {
+        let mut placed = *inst;
+        placed.translate(self.offset[0], self.offset[1]);
+        if (self.meta & SPATIAL_FLAG_PHASES) != 0
+            && inst.kind() == Some(crate::Kind::Glyph)
+            && inst.uv[2] == 0.0
+            && inst.radii[3] == 0.0
+            && inst.params[0] == 0.0
+        {
+            for k in 0..2 {
+                let (whole, phase) = glyph_phase(self.offset[k]);
+                placed.rect[k] = inst.rect[k] + whole;
+                placed.uv[k] = phase.mul_add(inst.rect[k + 2], inst.uv[k]);
+            }
+        }
+        placed
+    }
+
     /// Returns `true` when every byte of `self` equals [`Self::IDENTITY`] (conservatively
     /// treating `-0.0` as non-identity, matching GPU spatial upload dirty tracking).
     #[inline]
@@ -150,6 +183,7 @@ impl SpatialNode {
             | SPATIAL_FLAG_FRAC_OFFSET
             | SPATIAL_FLAG_FRAC_CLIP
             | SPATIAL_FLAG_EXEMPT_FADE
+            | SPATIAL_FLAG_PHASES
             | 0xFF00;
         let mut m = self.meta & PRESERVE;
         if (self.fade[0] | self.fade[1] | self.fade[2]) != 0 {
