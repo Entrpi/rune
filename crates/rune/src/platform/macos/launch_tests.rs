@@ -315,3 +315,15 @@ fn the_launch_ignores_appkits_saved_windows() {
     ignore_saved_windows();
     assert!(NSUserDefaults::standard_user_defaults().bool_for_key(&NSString::from_str(IGNORE_SAVED_WINDOWS)));
 }
+
+/// AppKit reads the default as it makes the application's update cycle. What it reads is a "no" the
+/// launch registered, not a default nobody set.
+#[test]
+fn the_launch_takes_events_as_they_come() {
+    use rune_objc::NSString;
+    use rune_objc::foundation::NSUserDefaults;
+    let (defaults, key) = (NSUserDefaults::standard_user_defaults(), NSString::from_str(UPDATE_CYCLE));
+    take_events_at_once();
+    assert!(defaults.object_for_key(&key).is_some(), "registered");
+    assert!(!defaults.bool_for_key(&key));
+}

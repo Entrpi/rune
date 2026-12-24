@@ -277,17 +277,32 @@ fn is_main_thread() -> bool {
 /// registered default: the user's own setting and that argument still win.
 /// `RUNE_APPKIT_RESTORES` keeps AppKit's order.
 #[doc(hidden)] pub fn ignore_saved_windows() {
+    if ignores_saved_windows() { register_default(IGNORE_SAVED_WINDOWS, true); }
+}
+
+/// As the event loop starts, before `NSApplication.shared`. In an app built with the macOS 26 SDK
+/// or later, AppKit hands out events only once per update cycle: each waits for the main display's
+/// next refresh, whatever screen its window is on. Beside a 60 Hz main display a drag on a 120 Hz
+/// screen then moves 60 times a second, and input is up to 16.7 ms old before the app sees it.
+/// Rune draws on its own display link, so it has no use for that cycle and takes events as they come.
+///
+/// AppKit's switch for it isn't documented; where it does nothing, events wait as before. A
+/// registered default: the user's own setting and `-NSApplicationUpdateCycleEnabled YES` still win.
+#[doc(hidden)] pub fn take_events_at_once() { register_default(UPDATE_CYCLE, false); }
+
+/// The default AppKit reads as it makes the application's update cycle.
+#[doc(hidden)] pub const UPDATE_CYCLE: &str = "NSApplicationUpdateCycleEnabled";
+
+/// Sets a default for this process only: nothing is written to the user's preferences.
+fn register_default(key: &str, value: bool) {
     use rune_objc::foundation::{NSDictionary, NSNumber, NSUserDefaults};
     use rune_objc::{NSString, autoreleasepool};
-    if !ignores_saved_windows() { return; }
     autoreleasepool(|| {
-        let key = NSString::from_str(IGNORE_SAVED_WINDOWS);
-        let yes = NSNumber::new_bool(true);
-        // SAFETY: `key` is a non-null `NSString *` and `yes` is a non-null `NSNumber *`.
-        let values = unsafe { NSDictionary::from_pairs(&[key.as_objc_ptr()], &[yes.as_objc_ptr().cast_const()]) };
+        let (key, value) = (NSString::from_str(key), NSNumber::new_bool(value));
+        // SAFETY: `key` is a non-null `NSString *` and `value` is a non-null `NSNumber *`.
+        let values = unsafe { NSDictionary::from_pairs(&[key.as_objc_ptr()], &[value.as_objc_ptr().cast_const()]) };
         // SAFETY: `registerDefaults:` wants a property-list dictionary: its one key is an
-        // `NSString` and its one value an `NSNumber` (a Boolean), both property-list types. A
-        // registered default is not written to the user's preferences.
+        // `NSString` and its one value an `NSNumber` (a Boolean), both property-list types.
         unsafe { NSUserDefaults::standard_user_defaults().register_defaults(&values) };
     });
 }
