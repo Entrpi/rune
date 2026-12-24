@@ -405,6 +405,7 @@ impl Renderer {
             layer_encode_passes: _,
             gpu_timer: _,
             frame_draw_counters: _,
+            left_out: _,
         } = self;
         Some(WarmRenderer {
             effect_warm,

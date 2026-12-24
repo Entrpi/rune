@@ -158,7 +158,7 @@ fn its_extent_holds_every_place_it_takes_also_past_its_goal() {
                 assert!(v.x >= lo.x - 0.1 && v.y >= lo.y - 0.1 && v.x <= hi.x + 0.1 && v.y <= hi.y + 0.1, "{spring:?} from {from}: {v:?} outside {lo:?} {hi:?}");
             }
         }
-        assert!(spring.bounce() <= 0.0 || path.extent(1.0).1.y > 180.5, "it swings past");
+        assert!(spring.zeta() >= 1.0 || path.extent(1.0).1.y > 180.5, "it swings past");
     }
 }
 

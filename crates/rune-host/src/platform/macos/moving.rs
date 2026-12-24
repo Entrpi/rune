@@ -2,8 +2,10 @@
 //!
 //! The group's picture is an `IOSurface` shown by a `CALayer`, inside another that clips it as the
 //! window did, above the window's `CAMetalLayer`. The layer plays the group's [`Path`] as a sampled
-//! animation, so it goes on by itself. Whatever changes who shows the group is done in the same
-//! `CATransaction` as the window's own picture.
+//! animation, so it goes on by itself. It appears in the same `CATransaction` as the window's own
+//! picture without the group. That doesn't bring the two to the screen together: what changes about a
+//! layer is there a refresh sooner than a drawable, whether the GPU is done with that or not (60 Hz,
+//! macOS 27.2). So it goes only once a picture that has the group again has been shown.
 //!
 //! What to do and when is [`rune_present::away::Away`]'s business, not this module's.
 
@@ -14,6 +16,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use rune_motion::{Path, Vec2};
+use rune_present::away::Played;
 use rune_objc::core_graphics::CGColorSpace;
 use rune_objc::foundation::{NSArray, NSNumber};
 use rune_objc::io_surface::{IOSurfaceCreate, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth};
@@ -64,7 +67,7 @@ struct Shown {
     _surface: Surface,
     place: Place,
     /// The path as it is played: from and to whole pixels, as the window draws what rests.
-    path: Path,
+    path: Played,
 }
 
 /// The layers of one window's moving group.
@@ -133,7 +136,7 @@ impl GroupLayers {
         self.hide();
         let s = f64::from(place.scale);
         let Some(host) = self.base.ensure_host(s) else { return };
-        let path = path.between(place.on_pixels(path.at(path.start())), place.on_pixels(path.target()));
+        let path = Played::new(path.between(place.on_pixels(path.at(path.start())), place.on_pixels(path.target())));
         // SAFETY: new layers of our own on the main thread, inside an open transaction. An `IOSurface`
         // is an object a layer takes as its contents.
         let shown = unsafe {
@@ -153,17 +156,35 @@ impl GroupLayers {
             let (): () = msg_send![&*host, addSublayer: clip.as_ptr()];
             Shown { clip, layer, _surface: surface, place, path }
         };
-        play(&shown, None);
+        play(&shown);
         self.shown = Some(shown);
     }
 
     /// Goes on along `to` from `at` on.
     pub(crate) fn turn(&mut self, to: &Path, at: f64) {
         let Some(shown) = self.shown.as_mut() else { return };
-        let before = shown.path;
-        shown.path = to.between(before.at(at), shown.place.on_pixels(to.target()));
+        shown.path.turn(to.between(shown.path.at(at), shown.place.on_pixels(to.target())), at);
         let mut tx = Transaction::begin();
-        play(shown, Some((&before, at)));
+        play(shown);
+        tx.commit();
+    }
+
+    /// Has the layer go by itself at `at`, however busy the app is then.
+    pub(crate) fn until(&mut self, at: f64) {
+        let Some(shown) = &self.shown else { return };
+        let mut tx = Transaction::begin();
+        // SAFETY: our own live layer and a new object on the main thread, inside an open transaction.
+        unsafe {
+            let Some(class) = lookup_class(c"CABasicAnimation") else { return };
+            let Some(anim) = Retained::<AnyObject>::retain_raw(msg_send![class, animationWithKeyPath: NSString::from_str("opacity").as_objc_ptr()]) else { return };
+            let gone = NSNumber::new_f64(0.0);
+            let (): () = msg_send![&*anim, setFromValue: gone.as_ptr()];
+            let (): () = msg_send![&*anim, setToValue: gone.as_ptr()];
+            let (): () = msg_send![&*anim, setBeginTime: at];
+            // As good as for ever: it is taken away as soon as the app gets to it.
+            let (): () = msg_send![&*anim, setDuration: 86_400.0_f64];
+            let (): () = msg_send![&*shown.clip, addAnimation: anim.as_ptr(), forKey: NSString::from_str("until").as_objc_ptr()];
+        }
         tx.commit();
     }
 
@@ -223,17 +244,17 @@ fn make(gpu: &crate::render::Gpu, size: (u32, u32), format: rune_gpu::TextureFor
     Some(surface)
 }
 
-/// Has the layer go along its path, and until a time along the one `before` it. So it makes no
+/// Has the layer go along its path, and until the last turns along those before. So it makes no
 /// difference which refresh the change reaches the screen in.
-fn play(shown: &Shown, before: Option<(&Path, f64)>) {
-    let path = &shown.path;
+fn play(shown: &Shown) {
+    let path = shown.path.path();
     // From a little ago: the first refresh to see this may be earlier than the clock says now.
     let begin = media_now().min(path.start()) - 2.0 / RATE;
     let steps = ((path.end() - begin) * RATE).ceil().clamp(1.0, (LONGEST + 1.0) * RATE) as usize;
     let c = shown.place.crop.map(|v| f64::from(v) / f64::from(shown.place.scale));
     let at = |k: usize| {
         let t = begin + k as f64 / RATE;
-        let v = match before { Some((before, until)) if t < until => before.at(t), _ if k == steps => path.target(), _ => path.at(t) };
+        let v = if k == steps { path.target() } else { shown.path.at(t) };
         [c[0] + f64::from(v.x), c[1] + f64::from(v.y)]
     };
     let places: Vec<[f64; 2]> = (0..=steps).map(at).collect();

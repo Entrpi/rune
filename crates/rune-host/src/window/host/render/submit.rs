@@ -158,6 +158,7 @@ use super::*;
             }
         }
         let caret_was_failed = l.native.carets.setup_failed();
+        l.native.moving.watch(&frame);
         crate::window::host::draw::moving::present_moving(l, |l| {
             let native = &mut l.native;
             let mut shown = false;

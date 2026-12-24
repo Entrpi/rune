@@ -43,10 +43,11 @@ fn block() {
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let (rows, characters): (usize, usize) = (arg(1, "20").parse().unwrap(), arg(2, "50").parse().unwrap());
     let h = 480. / rows as f32;
-    let list = (0..rows).fold(col().w_full().h(480.), |c, i| {
+    // `BUSY_CARD=1`: one plain card moves, without any text.
+    let list = if on("BUSY_CARD") { el().w_full().h(480.).radius(16.).fill(Color { r: 0.5, g: 0.2, b: 0.6, a: 1. }) } else { (0..rows).fold(col().w_full().h(480.), |c, i| {
         c.child(el().key(format!("r{i}")).w_full().h(h).child(text(if i == 3 && s.n > 0 { format!("changed {} times", s.n) } else { line(i, characters) }).font(TextStyle::new((h * 0.72).min(14.), 400.)))
             .on_press(move |_: &mut State, _: &mut Tx| println!("row {i} {:.6}", stamp())))
-    });
+    }) };
     // `BUSY_MARK=1`: a white bar that moves with the rows, for a watcher of the screen.
     let list = if std::env::var_os("BUSY_MARK").is_some() { list.child(el().absolute(780., 0.).key("mark").size(16., 40.).fill(Color::WHITE)) } else { list };
     el().w_full().h_full().fill(Color::BLACK)

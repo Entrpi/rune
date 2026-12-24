@@ -672,6 +672,20 @@ fn notify_present_waiters() {
         }
     }
 
+    /// Sets `shown` and wakes the app once `texture`, not presented yet, has reached the screen.
+    #[doc(hidden)] pub fn when_shown(texture: &rune_gpu::SurfaceTexture, shown: Arc<std::sync::atomic::AtomicBool>) {
+        let handler: RcBlock<dyn Fn(NonNull<MTLDrawable>)> = RcBlock::new(move |d: NonNull<MTLDrawable>| {
+            // SAFETY: Metal passes the presented drawable for the handler's duration. It has no time
+            // when it was dropped.
+            if unsafe { d.as_ref() }.presented_time() > 0.0 { shown.store(true, std::sync::atomic::Ordering::Release); wake_main(); }
+        });
+        let _ = crate::gpu::with_drawable(texture, |drawable| {
+            // SAFETY: `with_drawable` borrows a live `CAMetalDrawable` (conforming to `MTLDrawable`)
+            // prior to presentation; Metal copies the block, which captures only the `Arc`.
+            unsafe { NonNull::from(drawable).cast::<MTLDrawable>().as_ref().add_presented_handler(handler.as_ptr()); }
+        });
+    }
+
     /// Attaches `addPresentedHandler:` directly to an already-acquired, not-yet-presented
     /// `SurfaceTexture` when a consumer (such as a late `Tx::after_presented` queued during
     /// `step_runtime`) appears after an unobserved `nextDrawable` call.

@@ -9,6 +9,11 @@
 //! [`Away::step`] decides, once a frame, whether that changes. A change is only planned until the
 //! frame that carries it has been presented: until then the old owner still shows the group, and if
 //! the frame never gets there, nothing has changed.
+//!
+//! A picture and a layer that change together don't get to the screen together: on a Mac the layer is
+//! a refresh earlier, whatever transaction they share. So the two overlap, in the same place, and the
+//! group is never missing: the layer comes with the picture that leaves the group out, and stays until
+//! a picture that has it again is known to be on the screen ([`Event::Shown`]).
 
 use rune_core::machine::Effects;
 use rune_motion::{AnimationStore, NoPath, NodeId, Path, Prop, Vec2};
@@ -51,8 +56,8 @@ pub struct Leg {
 /// What moves in the frame just stepped.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motion {
-    /// Nothing.
-    Still,
+    /// Nothing. Where a group that is away, or whose layer is still there, is at rest.
+    Still(Option<Vec2>),
     /// A group, on its path as if the frame were seen when it was meant to be, and whether the system
     /// may move it. While a group is away and on a path, this is that group, whatever else moves.
     One(Leg, Result<(), Home>),
@@ -63,12 +68,15 @@ pub enum Motion {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
     /// The frame has stepped and is about to be drawn. It was meant to be seen at `due`, and nothing
-    /// it changes can be seen before `seen`, which is later when the step took long.
-    Frame { motion: Motion, due: f64, seen: f64 },
+    /// it changes can be seen before `seen`, which is later when the step took long. The screen shows a
+    /// new picture every `period` seconds.
+    Frame { motion: Motion, due: f64, seen: f64, period: f64 },
     /// What the planned change needs is there, or can't be had.
     Ready(bool),
     /// The frame has reached the screen, or was dropped.
     Presented(bool),
+    /// A picture of the window that has the group again is known to be on the screen.
+    Shown,
     /// The window can't take part from now on, but still shows what it shows.
     GiveBack(Home),
     /// The window shows nothing any more, or has lost what drew it.
@@ -80,11 +88,14 @@ pub enum Effect {
     /// Draw the group into a surface of its own, and answer [`Event::Ready`]. Until that is `true`
     /// the window draws it.
     Prepare(Leg),
-    /// With this frame, in one go: the layer appears on this path.
+    /// No later than this frame: the layer appears on this path, in place of one that is still there.
     Show(Leg),
     /// The layer goes on along `to` from `at` on, and along `from` until then.
     Turn { from: Leg, to: Leg, at: f64 },
-    /// The layer goes, as the window's picture has the group again.
+    /// The layer goes by itself from this time on, if it isn't gone by then: the window has the group
+    /// again, but not at rest in the same place, and the app may be too busy to say more.
+    Until(f64),
+    /// The layer goes: a picture of the window that has the group again is on the screen.
     Hide,
     /// The window's own picture is not what it showed last: draw all of it.
     Whole,
@@ -114,8 +125,9 @@ enum State {
     Away { leg: Leg, track: Path, owed: Option<Path>, back: Option<Home> },
     /// The frame under way turns it.
     Turning { from: Leg, to: Leg, track: Path, back: Option<Home>, at: f64 },
-    /// The frame under way has it again.
-    Landing { from: Leg, track: Path, owed: Option<Path>, at: f64, moves: bool },
+    /// The frame under way has it again. `until` is when the layer goes by itself, unless both are at
+    /// rest in the same place.
+    Landing { from: Leg, track: Path, owed: Option<Path>, at: f64, until: Option<f64> },
 }
 
 /// Where something was on the screen.
@@ -128,6 +140,26 @@ pub enum Seen {
     Unknown,
 }
 
+/// What a layer plays: a path, and until each of the last turns the one before it. A change to a layer
+/// can be on the screen before the turn it is about, and before the last one too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Played {
+    /// Each until when, oldest first.
+    before: [Option<(f64, Path)>; 2],
+    path: Path,
+}
+
+impl Played {
+    pub fn new(path: Path) -> Self { Self { before: [None; 2], path } }
+    pub fn path(&self) -> &Path { &self.path }
+    pub fn turn(&mut self, to: Path, at: f64) { *self = Self { before: [self.before[1], Some((at, self.path))], path: to }; }
+    /// The path it is on at `t`.
+    pub fn on(&self, t: f64) -> &Path { self.before.iter().flatten().find(|(until, _)| t < *until).map_or(&self.path, |(_, path)| path) }
+    pub fn at(&self, t: f64) -> Vec2 { self.on(t).at(t) }
+}
+
+fn close(a: Vec2, b: Vec2) -> bool { (a.x - b.x).abs() < CLOSE && (a.y - b.y).abs() < CLOSE }
+
 /// Where the store has an away group going. It may have it at its goal already when the screen doesn't:
 /// it was behind and took a turn for one that leads nowhere, or ran on with a turn the screen still
 /// `owes`.
@@ -137,14 +169,28 @@ fn read(store: &AnimationStore, prop: Prop<Vec2>, leg: &Leg, ahead: f64, owes: b
     })
 }
 
+/// The layer of a group that the window has again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cover {
+    leg: Leg,
+    /// Whether it goes by itself, and when: at rest over a picture that has the group in the same place
+    /// it can wait as long as it takes.
+    goes: Goes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Goes { Not, Once(f64), Set }
+
 /// One window's group that may go away.
 #[derive(Clone, Debug, Default)]
 pub struct Away {
     state: State,
+    covers: Option<Cover>,
     /// How far the screen's clock is ahead of the store's.
     ahead: f64,
-    /// What the screen showed before, each until when. Oldest first.
-    past: Vec<(f64, Leg)>,
+    /// What the screen showed before, each until when: a group on its way, or none, when the window had
+    /// all. Oldest first.
+    past: Vec<(f64, Option<Leg>)>,
     /// Up to when anything older has been forgotten.
     forgotten: f64,
     why: Option<Home>,
@@ -167,8 +213,17 @@ impl Away {
         }
     }
 
-    /// Whether the frame under way changes who shows the group, or its path: its picture and the
-    /// layer have to get to the screen together.
+    /// Whether the layer is still there though the window has the group again: [`Event::Shown`] is due.
+    pub fn covers(&self) -> bool { self.covers.is_some() }
+
+    /// Whether the frame under way takes the group away: its layer mustn't get to the screen later than
+    /// the picture that leaves it out.
+    pub fn lifts(&self) -> bool { matches!(self.state, State::Lifting { .. }) }
+
+    /// Whether [`Event::Shown`] is due for the picture that is about to be presented, or was before.
+    pub fn lands(&self) -> bool { self.covers() || matches!(self.state, State::Landing { .. }) }
+
+    /// Whether the frame under way changes who shows the group, or its path.
     pub fn changes(&self) -> bool { matches!(self.state, State::Lifting { .. } | State::Turning { .. } | State::Landing { .. }) }
 
     /// Why the group last stayed home or went back.
@@ -193,7 +248,7 @@ impl Away {
             (Ok(path), Some(id)) => Motion::One(Leg { id, path }, may),
             (Err(NoPath::NotASpring), _) => Motion::Other(Home::NotASpring),
             _ if others => Motion::Other(Home::OtherMotion),
-            _ => Motion::Still,
+            _ => Motion::Still(away.map(|(leg, _)| leg).or(self.covers.as_ref().map(|c| &c.leg)).and_then(|leg| store.get(leg.id, prop))),
         }
     }
 
@@ -226,28 +281,28 @@ impl Away {
     /// Where the screen had the group at `at`.
     pub fn seen(&self, at: f64) -> Seen {
         if at < self.forgotten { return Seen::Unknown; }
-        let then = self.past.iter().find(|(until, _)| at < *until).map(|(_, leg)| *leg).or_else(|| self.leg());
+        let then = self.past.iter().find(|(until, _)| at < *until).map_or_else(|| self.leg(), |(_, leg)| *leg);
         then.map_or(Seen::AsPainted, |leg| Seen::At(leg.id, leg.path.at(at)))
     }
 
     /// Forgets what the screen showed before `at`: no input is that old any more.
     pub fn forget(&mut self, at: f64) { self.past.retain(|(until, _)| *until > at); }
 
-    fn was(&mut self, until: f64, leg: Leg) {
+    fn was(&mut self, until: f64, leg: Option<Leg>) {
         if self.past.len() == PAST { self.forgotten = self.past.remove(0).0; }
         self.past.push((until, leg));
     }
 
     fn steered(&self, id: NodeId, at: f64) -> bool {
-        self.past.iter().rev().take(TURNS).filter(|(until, leg)| leg.id == id && at - until < STEERED_WITHIN).count() == TURNS
+        self.past.iter().rev().take(TURNS).filter(|(until, leg)| leg.is_some_and(|leg| leg.id == id) && at - until < STEERED_WITHIN).count() == TURNS
     }
 
     pub fn step(&mut self, event: Event) -> Effects<Effect> {
         match event {
-            Event::Frame { motion, due, seen } => {
+            Event::Frame { motion, due, seen, period } => {
                 // A frame that was given up before it was presented changed nothing.
                 let mut effects = if self.changes() { self.step(Event::Presented(false)) } else { Effects::none() };
-                effects.extend(self.frame(motion, due, seen));
+                effects.extend(self.frame(motion, due, seen, period));
                 effects
             }
             Event::Ready(ok) => {
@@ -257,6 +312,7 @@ impl Away {
                 Effects::none()
             }
             Event::Presented(ok) => self.presented(ok),
+            Event::Shown => if self.covers.take().is_some() { Effects::one(Effect::Hide) } else { Effects::none() },
             Event::GiveBack(why) => {
                 // The frame under way was never shown.
                 let mut effects = if self.changes() { self.step(Event::Presented(false)) } else { Effects::none() };
@@ -264,25 +320,32 @@ impl Away {
                 effects
             }
             Event::Drop => {
-                let shown = self.leg();
+                let shown = self.covers.take().is_some() || self.leg().is_some();
                 let was_left_out = self.left_out().is_some();
                 if !matches!(self.state, State::Rest) { self.state = State::Moves; }
                 self.past.clear();
                 match (shown, was_left_out) {
-                    (Some(_), _) => Effects::two(Effect::Hide, Effect::Whole),
-                    (None, true) => Effects::one(Effect::Whole),
-                    (None, false) => Effects::none(),
+                    (true, _) => Effects::two(Effect::Hide, Effect::Whole),
+                    (false, true) => Effects::one(Effect::Whole),
+                    (false, false) => Effects::none(),
                 }
             }
         }
     }
 
-    fn frame(&mut self, motion: Motion, due: f64, seen: f64) -> Effects<Effect> {
+    fn frame(&mut self, motion: Motion, due: f64, seen: f64, period: f64) -> Effects<Effect> {
+        // The window's picture may be a refresh late.
+        let until = Some(seen + 1.5 * period);
         match self.state {
             State::Rest | State::Moves => {
                 let rested = self.state == State::Rest;
+                // The window has it elsewhere from this frame on.
+                if let Some(Cover { leg, goes }) = &mut self.covers && *goes != Goes::Set {
+                    let same = matches!(motion, Motion::Still(Some(at)) if close(at, leg.path.target()));
+                    *goes = if same { Goes::Not } else { Goes::Once(seen + 0.5 * period) };
+                }
                 self.state = match motion {
-                    Motion::Still => State::Rest,
+                    Motion::Still(_) => State::Rest,
                     Motion::One(leg, Ok(())) if rested => {
                         // Nobody has seen it move yet, so it starts when it is first seen.
                         let leg = Leg { path: leg.path.later(seen - due), ..leg };
@@ -298,8 +361,12 @@ impl Away {
                 let (now, may) = match motion {
                     Motion::One(now, may) if now.id == leg.id => (now.path, may),
                     // At its end, or put somewhere by the app: that is where it is now.
-                    Motion::Still | Motion::One(..) => { self.state = State::Landing { from: leg, track, owed, at: seen, moves: false }; return Effects::none(); }
-                    Motion::Other(why) => { self.why = Some(why); self.state = State::Landing { from: leg, track, owed, at: seen, moves: true }; return Effects::none(); }
+                    Motion::Still(_) | Motion::One(..) => {
+                        // Over a picture that has it in the same place the layer can wait as long as it takes.
+                        let same = leg.path.end() <= seen && matches!(motion, Motion::Still(Some(at)) if close(at, leg.path.target()));
+                        self.state = State::Landing { from: leg, track, owed, at: seen, until: until.filter(|_| !same) };
+                        return Effects::none(); }
+                    Motion::Other(why) => { self.why = Some(why); self.state = State::Landing { from: leg, track, owed, at: seen, until }; return Effects::none(); }
                 };
                 let to = if !now.same_motion(&track) { Some(leg.path.turned(&now, &track, seen)) } else { owed.map(|to| leg.path.turned(&to, &leg.path, seen)) };
                 let turned = to.is_some();
@@ -308,9 +375,8 @@ impl Away {
                 if let Some(why) = back {
                     self.why = Some(why);
                     // The window can only take it over where the screen has it.
-                    let (app, screen) = (now.at(due), to.path.at(due));
-                    if seen <= due && (app.x - screen.x).abs() < CLOSE && (app.y - screen.y).abs() < CLOSE {
-                        self.state = State::Landing { from: leg, track, owed, at: seen, moves: true };
+                    if seen <= due && close(now.at(due), to.path.at(due)) {
+                        self.state = State::Landing { from: leg, track, owed, at: seen, until };
                         return Effects::none();
                     }
                 }
@@ -323,22 +389,30 @@ impl Away {
 
     fn presented(&mut self, ok: bool) -> Effects<Effect> {
         match self.state {
-            State::Lifting { leg, ready: true } if ok => { self.state = State::Away { leg, track: leg.path, owed: None, back: None }; Effects::one(Effect::Show(leg)) }
+            State::Lifting { leg, ready: true } if ok => {
+                self.was(leg.path.start(), None);
+                self.covers = None;
+                self.state = State::Away { leg, track: leg.path, owed: None, back: None }; Effects::one(Effect::Show(leg)) }
             State::Lifting { ready, .. } => { self.state = State::Moves; if ready { Effects::one(Effect::Whole) } else { Effects::none() } }
             State::Turning { from, to, track, back, at } if ok => {
-                self.was(at, from);
+                self.was(at, Some(from));
                 self.state = State::Away { leg: to, track, owed: None, back };
                 Effects::one(Effect::Turn { from, to, at })
             }
             State::Turning { from, to, track, back, .. } => { self.state = State::Away { leg: from, track, owed: Some(to.path), back }; Effects::one(Effect::Again) }
-            State::Landing { from, at, moves, .. } if ok => {
-                self.was(at, from);
-                self.state = if moves { State::Moves } else { State::Rest };
-                Effects::one(Effect::Hide)
+            State::Landing { from, at, until, .. } if ok => {
+                self.was(at, Some(from));
+                self.state = if until.is_some() { State::Moves } else { State::Rest };
+                self.covers = Some(Cover { leg: from, goes: if until.is_some() { Goes::Set } else { Goes::Not } });
+                until.map_or(Effects::one(Effect::Again), |at| Effects::two(Effect::Until(at), Effect::Again))
             }
             State::Landing { from, track, owed, .. } => { self.state = State::Away { leg: from, track, owed, back: None }; Effects::two(Effect::Whole, Effect::Again) }
             // The window still shows it where it was before it came to rest.
             State::Rest if !ok => { self.state = State::Moves; Effects::none() }
+            State::Rest | State::Moves if ok => match &mut self.covers {
+                Some(Cover { goes, .. }) if let Goes::Once(at) = *goes => { *goes = Goes::Set; Effects::one(Effect::Until(at)) }
+                _ => Effects::none(),
+            },
             State::Rest | State::Moves | State::Away { .. } => Effects::none(),
         }
     }

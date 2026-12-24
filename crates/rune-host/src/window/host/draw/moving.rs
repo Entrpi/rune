@@ -1,6 +1,8 @@
 //! A window's moving group in the hands of macOS ([`rune_present::away`], `RUNE_CA_MOTION=1`): what
 //! the window tells the state machine about each frame, and what it does with the answers.
 
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
 use rune_core::machine::Effects;
 use rune_motion::{NodeId, Vec2, prop};
 use rune_present::away::{Away, Effect, Event, Home, Seen};
@@ -21,6 +23,10 @@ use crate::platform::macos::moving::{GroupLayers, LONGEST, Place, media_now};
     content: u64,
     /// The window size and scale the layers were made for.
     made_for: ((u32, u32), f32),
+    /// When a refresh of the screen is, and how long one takes.
+    refresh: (f64, f64),
+    /// Set once a picture that has the group again has reached the screen.
+    shown: Arc<AtomicBool>,
     /// The window's own picture isn't what it showed last.
     whole: bool,
     /// How often a group stayed home or came back, by [`Home`], and how often one went.
@@ -41,26 +47,38 @@ const OLDEST_INPUT: f64 = 60.0;
 impl MovingGroup {
     #[doc(hidden)] pub fn new(flag: std::rc::Rc<std::cell::Cell<crate::window::shell_hooks::PresentFlag>>) -> Self {
         Self {
-            away: Away::default(), layers: GroupLayers::new(flag), picture: None, content: 0, made_for: ((0, 0), 0.0), whole: false,
+            away: Away::default(), layers: GroupLayers::new(flag), picture: None, content: 0, made_for: ((0, 0), 0.0), refresh: (0.0, 0.0), shown: Arc::default(), whole: false,
             stayed: [0; 16], went: 0, log: rune_core::env::var_os("RUNE_MOTION_LOG").is_some(),
         }
     }
 
     /// A group is away, or the frame under way changes that.
-    #[doc(hidden)] pub fn busy(&self) -> bool { self.away.leg().is_some() || self.away.changes() || self.whole }
+    #[doc(hidden)] pub fn busy(&self) -> bool { self.away.leg().is_some() || self.away.changes() || self.away.covers() || self.whole }
 
     /// The frame under way has to draw all of the window.
     #[doc(hidden)] pub fn needs_whole(&self) -> bool { self.whole || self.away.changes() }
 
     fn note(&self, what: std::fmt::Arguments<'_>) { if self.log { eprintln!("@{:.3} group: {what}", media_now() * 1e3); } }
 
-    /// Does what the state machine asks. Those that touch layers run in the transaction that is open.
+    /// When what was on the screen at `at` got there: the refresh before it.
+    fn refreshed(&self, at: f64) -> f64 {
+        let (one, period) = self.refresh;
+        if period > 0.0 { one + ((at - one) / period).floor() * period } else { at }
+    }
+
+    /// Before `frame` is presented: has the screen say when it shows it, if the group's layer waits for that.
+    #[doc(hidden)] pub fn watch(&mut self, frame: &rune_gpu::SurfaceTexture) {
+        if self.away.lands() { crate::frame::present_time::metal::when_shown(frame, self.shown.clone()); }
+    }
+
+    /// Does what the state machine asks. Those that touch layers run in the transaction that is open, if one is.
     fn act(&mut self, effects: Effects<Effect>) {
         for e in effects {
             match e {
                 Effect::Prepare(_) | Effect::Again => {}
                 Effect::Show(leg) => { self.went += 1; self.layers.show(&leg.path); self.note(format_args!("away until {:.3}", leg.path.end() * 1e3)); }
                 Effect::Turn { to, at, .. } => { self.layers.turn(&to.path, at); self.note(format_args!("turns at {:.3}, until {:.3}", at * 1e3, to.path.end() * 1e3)); }
+                Effect::Until(at) => { self.layers.until(at); self.note(format_args!("the window has it, its layer goes at {:.3}", at * 1e3)); }
                 Effect::Hide => { self.layers.hide(); self.note(format_args!("home, {:?}", self.away.why())); }
                 Effect::Whole => self.whole = true,
             }
@@ -87,12 +105,12 @@ impl WindowFrame<'_> {
         let Some(l) = self.host.win.as_mut() else { return };
         let (period, size, scale) = (period(l), (l.config.width, l.config.height), l.window.scale_factor() as f32);
         let g = &mut l.native.moving;
-        if g.away.leg().is_some() {
-            if g.made_for != (size, scale) { g.drop_all(); } else if !offered { let e = g.away.step(Event::GiveBack(Home::Window)); g.act(e); }
-        }
+        if g.shown.swap(false, Ordering::AcqRel) { let e = g.away.step(Event::Shown); g.act(e); }
+        if g.away.leg().is_some() && (!offered || g.made_for != (size, scale)) { let e = g.away.step(Event::GiveBack(Home::Window)); g.act(e); }
         let rt = self.host.app.rt_mut();
         let step = crate::frame::clock::split(frame_time.saturating_duration_since(last).as_secs_f64(), rt.animating || compositing);
         let due = media(frame_time) + period;
+        g.refresh = (due, period);
         let ahead = due - (rt.scene.store().now() + step.total());
         g.away.before_step(rt.scene.store_mut(), prop::OFFSET, ahead, due - step.dt);
         g.away.forget(due - OLDEST_INPUT);
@@ -111,7 +129,7 @@ impl WindowFrame<'_> {
     }
 
     /// After the step: what becomes of the group. Returns whether the drawable has to be acquired
-    /// again, to be presented together with the layers.
+    /// again, to be presented together with its layer.
     pub(super) fn plan_moving(&mut self) -> bool {
         if !moves_groups() { return false; }
         let frame_time = self.state.frame_time.unwrap_or_else(crate::time::now);
@@ -140,13 +158,12 @@ impl WindowFrame<'_> {
         let lost = leg.is_some_and(|leg| !scoped(leg.id));
         let motion = if lost { rune_present::away::Motion::Other(Home::Changes) } else { g.away.motion(rt.scene.store(), prop::OFFSET, group, found.others) };
         let why = g.away.why();
-        let effects = g.away.step(Event::Frame { motion, due, seen });
+        let effects = g.away.step(Event::Frame { motion, due, seen, period });
         g.act(effects);
         if g.away.why() != why && let Some(why) = g.away.why() { g.stayed[why as usize] += 1; g.note(format_args!("stays home: {why:?}")); }
-        let changes = g.away.changes();
-        if changes { g.note(format_args!("changes hands or turns, due {:.3} seen {:.3}", due * 1e3, seen * 1e3)); }
+        if g.away.changes() { g.note(format_args!("changes hands or turns, due {:.3} seen {:.3}", due * 1e3, seen * 1e3)); }
         let Some(surface) = l.surface.as_ref() else { return false };
-        g.layers.together(changes, &l.window, surface)
+        g.layers.together(g.away.lifts(), &l.window, surface)
     }
 }
 
@@ -155,13 +172,13 @@ fn period(l: &Win) -> f64 { l.native.pacing.as_ref().map_or(1.0 / 60.0, |p| p.hw
 /// Has `present` present the frame, and with it whatever changes about the group.
 #[doc(hidden)] pub fn present_moving(l: &mut Win, present: impl FnOnce(&mut Win) -> bool) -> bool {
     if !l.native.moving.away.changes() { return present(l); }
-    let mut tx = l.native.moving.layers.transaction();
+    // One that comes home, or turns, has a layer on the screen all the while.
+    let mut tx = l.native.moving.away.lifts().then(|| l.native.moving.layers.transaction());
     let shown = present(l);
     let g = &mut l.native.moving;
     let effects = g.away.step(Event::Presented(shown));
     g.act(effects);
-    tx.commit();
-    g.layers.apart();
+    if let Some(tx) = &mut tx { tx.commit(); g.layers.apart(); }
     shown
 }
 
@@ -205,7 +222,7 @@ impl Host {
     #[doc(hidden)] pub fn put_group(&mut self, at: Option<Instant>) -> Option<Option<(GroupPlace, Vec2)>> {
         let Some(l) = self.win.as_ref().filter(|_| moves_groups()) else { return Some(None) };
         let Some(at) = at else { return Some(None) };
-        match l.native.moving.away.seen(media(at)) {
+        match l.native.moving.away.seen(l.native.moving.refreshed(media(at))) {
             Seen::AsPainted => Some(None),
             Seen::At(id, place) => {
                 let scale = self.app.rt().env.scale;
