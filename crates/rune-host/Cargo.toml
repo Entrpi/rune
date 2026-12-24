@@ -144,7 +144,7 @@ web-sys = { workspace = true, features = ["Element", "HtmlCanvasElement", "Windo
 rune-objc = { workspace = true, features = ["core-graphics", "foundation", "metal", "quartz-core"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rune-objc = { workspace = true, features = ["app-kit", "core-text", "core-video"] }
+rune-objc = { workspace = true, features = ["app-kit", "core-text", "core-video", "io-surface"] }
 rune-window = { workspace = true, features = ["macos"] }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]

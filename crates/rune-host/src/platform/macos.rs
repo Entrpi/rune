@@ -41,6 +41,7 @@ use crate::{KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlaySuppor
 #[doc(hidden)] pub mod launch;
 #[doc(hidden)] pub mod launch_policy;
 #[doc(hidden)] pub mod lookup;
+#[doc(hidden)] pub mod moving;
 #[doc(hidden)] pub mod pointer;
 #[doc(hidden)] pub mod presence;
 mod presentation;

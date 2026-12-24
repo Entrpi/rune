@@ -163,6 +163,20 @@ fn its_extent_holds_every_place_it_takes_also_past_its_goal() {
 }
 
 #[test]
+fn between_whole_pixels_it_takes_the_same_way_less_than_a_pixel_off() {
+    for spring in SPRINGS {
+        let mut s = store();
+        s.set(N, prop::OFFSET, at(0.3, 10.4));
+        s.tick_at(1.0);
+        s.animate(N, prop::OFFSET, at(0.3, 180.6), spring);
+        let path = s.path(N, prop::OFFSET, 0.0).unwrap();
+        let whole = path.between(at(0.0, 10.0), at(0.0, 181.0));
+        assert_eq!((whole.at(path.start()), whole.at(whole.end())), (at(0.0, 10.0), at(0.0, 181.0)));
+        for k in 0..2000 { let t = 1.0 + f64::from(k) * 0.001; assert!(far(whole.at(t), path.at(t)) < 1.0, "{spring:?} at {t}"); }
+    }
+}
+
+#[test]
 fn only_plain_springs_have_a_path() {
     let still = store();
     assert_eq!(still.path(N, prop::OFFSET, 0.0), Err(NoPath::Still));

@@ -317,6 +317,8 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
             gpu_failed: true,
         };
     }
+    #[cfg(target_os = "macos")]
+    host.encode_moving(&mut prepared.encoder);
     let (has_corners, has_alpha) = host.win.as_ref().map_or((false, false), |l| {
         (
             l.corners.as_ref().is_some_and(|c| c.is_prepared()) && corners > 0.0,

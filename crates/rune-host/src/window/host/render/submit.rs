@@ -157,22 +157,26 @@ use super::*;
                 *drawable = Some(seq);
             }
         }
-        let native = &mut l.native;
-        let caret_was_failed = native.carets.setup_failed();
-        native
-            .dot_cycles
-            .present(dc_draws, scale, dc_color, rt_clock, || {
-                native
-                    .carets
-                    .present(caret_draws, scale, dc_color, rt_clock, || {
-                        native.native_views.present(nv_draws, scale, || {
-                            native
-                                .materials
-                                .present(draws, scale, || gpu.queue.present(frame))
+        let caret_was_failed = l.native.carets.setup_failed();
+        crate::window::host::draw::moving::present_moving(l, |l| {
+            let native = &mut l.native;
+            let mut shown = false;
+            native
+                .dot_cycles
+                .present(dc_draws, scale, dc_color, rt_clock, || {
+                    native
+                        .carets
+                        .present(caret_draws, scale, dc_color, rt_clock, || {
+                            native.native_views.present(nv_draws, scale, || {
+                                native
+                                    .materials
+                                    .present(draws, scale, || shown = frame.present_shown())
+                            })
                         })
-                    })
-            });
-        if !caret_was_failed && native.carets.setup_failed() {
+                });
+            shown
+        });
+        if !caret_was_failed && l.native.carets.setup_failed() {
             let rt = host.app.rt_mut();
             rt.paint.set_native_carets(false);
             rt.commit.dirty = true;
@@ -371,6 +375,8 @@ use super::*;
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
     host.note_frame_texture_released();
     *present_returned = host.frame_reports.stamp();
+    #[cfg(target_os = "macos")]
+    host.moving_after_present();
     let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         return crate::time::now();
     };

@@ -87,6 +87,7 @@ impl WindowFrame<'_> {
                     }
                 }
             }
+            need_reacquire |= self.plan_moving();
             if need_reacquire {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }

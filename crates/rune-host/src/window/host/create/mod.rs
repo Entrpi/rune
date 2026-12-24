@@ -586,6 +586,8 @@ impl Host {
         #[cfg(target_os = "macos")]
         let carets = crate::platform::macos::caret::CaretLayers::new(materials.present_flag());
         #[cfg(target_os = "macos")]
+        let moving = crate::window::host::draw::moving::MovingGroup::new(materials.present_flag());
+        #[cfg(target_os = "macos")]
         let slot_wake = {
             let handle = self.native_handle.clone();
             let mut wake = crate::window::surface::MetalSlotWake::new(Arc::new(move |ticket| {
@@ -610,6 +612,7 @@ impl Host {
             native_views,
             dot_cycles,
             carets,
+            moving,
             help: Default::default(),
             cursor_sync: Default::default(),
             full_screen,

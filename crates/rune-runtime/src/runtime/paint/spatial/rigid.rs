@@ -47,6 +47,13 @@ rune_core::tls::thread_local! {
     #[doc(hidden)] pub static TEST_OFFSET_SCOPES: std::cell::Cell<Option<OffsetScopes>> = const { std::cell::Cell::new(None) };
 }
 
+/// `RUNE_CA_MOTION=1`: on macOS, the system moves a group whose offset is on a spring, so it goes on
+/// while the app is busy. It needs groups in scopes of their own.
+#[doc(hidden)] pub fn moves_groups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "macos") && *ON.get_or_init(|| rune_core::env::var("RUNE_CA_MOTION").as_deref() == Some("1"))
+}
+
 #[inline]
 #[doc(hidden)] pub fn offset_scopes() -> OffsetScopes {
     #[cfg(any(test, feature = "test-helpers"))]
@@ -55,6 +62,7 @@ rune_core::tls::thread_local! {
     *MODE.get_or_init(|| match rune_core::env::var("RUNE_OFFSET_SCOPES").as_deref() {
         Some("glide") => OffsetScopes::Glide,
         Some("pixels") => OffsetScopes::Pixels,
+        _ if moves_groups() => OffsetScopes::Glide,
         _ => OffsetScopes::Off,
     })
 }

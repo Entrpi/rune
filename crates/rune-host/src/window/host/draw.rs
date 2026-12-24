@@ -35,6 +35,8 @@ use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 #[doc(hidden)] pub mod frame;
 #[doc(hidden)] pub mod gpu_telemetry;
 #[doc(hidden)] pub mod missed;
+#[cfg(target_os = "macos")]
+#[doc(hidden)] pub mod moving;
 #[doc(hidden)] pub mod quiet;
 #[doc(hidden)] pub mod quiet_app;
 #[doc(hidden)] pub mod reacquire;

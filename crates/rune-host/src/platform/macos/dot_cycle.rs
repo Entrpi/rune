@@ -77,7 +77,7 @@ pub(super) fn cg_rect_eq(a: CGRect, b: CGRect) -> bool {
 }
 
 /// Balanced `CATransaction` guard with implicit animations disabled (`setDisableActions: YES`).
-pub(super) struct Transaction(Option<&'static Class>);
+pub(crate) struct Transaction(Option<&'static Class>);
 
 impl Transaction {
     #[doc(hidden)] pub fn begin() -> Self {
@@ -92,7 +92,7 @@ impl Transaction {
         Self(class)
     }
 
-    pub(super) fn commit(&mut self) {
+    pub(crate) fn commit(&mut self) {
         if let Some(t) = self.0.take() {
             // SAFETY: closes the transaction opened by `begin`.
             unsafe { let (): () = msg_send![t, commit]; }
@@ -467,7 +467,7 @@ impl DotCycleLayers {
         }
     }
 
-    fn ensure_host(&mut self, scale: f64) -> Option<Retained<AnyObject>> {
+    pub(super) fn ensure_host(&mut self, scale: f64) -> Option<Retained<AnyObject>> {
         if !NSThread::is_main_thread() { return None; }
         let root = self.root_layer.clone()?;
         if self.host_layer.is_none() {

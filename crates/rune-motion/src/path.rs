@@ -101,6 +101,22 @@ impl Path {
         self
     }
 
+    /// The same spring, started when and as fast as this one is, from `first` to `last`: for a picture
+    /// whose resting places are whole pixels.
+    #[must_use]
+    pub fn between(&self, first: Vec2, last: Vec2) -> Self {
+        let mut out = *self;
+        for (lane, (first, last)) in out.lanes.iter_mut().zip([(first.x, last.x), (first.y, last.y)]) {
+            let (t0, v) = (lane.layer.t0, lane.layer.sample(lane.layer.t0).1);
+            lane.target = last;
+            lane.layer = match lane.spring {
+                Some(s) if lane.layer.kind != Kind::Rest => Layer::spring(s, t0, first - last, v, self.eps),
+                _ => Layer::REST,
+            };
+        }
+        out
+    }
+
     /// Whether `other` is this motion, at this time or another.
     pub fn same_motion(&self, other: &Self) -> bool {
         self.lanes.iter().zip(&other.lanes).all(|(a, b)| {

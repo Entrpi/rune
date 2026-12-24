@@ -65,7 +65,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); w.native.carets.clear(); }
+            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); w.native.carets.clear(); w.native.moving.drop_all(); }
         }
         self.secure_input.set(false);
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
@@ -205,7 +205,7 @@ impl Host {
             {
                 w.native.prime.stop();
                 w.reset_launch_display();
-                w.native.dot_cycles.clear(); w.native.carets.clear();
+                w.native.dot_cycles.clear(); w.native.carets.clear(); w.native.moving.drop_all();
             }
             let _ = w.pointer_grab.sync_with(self.app.rt_mut(), false, |_| Ok::<(), ()>(()));
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -600,7 +600,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); w.native.carets.clear(); }
+            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); w.native.carets.clear(); w.native.moving.drop_all(); }
         }
         #[cfg(target_os = "windows")]
         self.look_stale();

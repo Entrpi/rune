@@ -188,7 +188,16 @@ impl FrameClock {
     }
 
     #[doc(hidden)] pub fn presented_core(&mut self, rt: &mut RuntimeCore, done: Instant) {
+        // A group the system moves starts when the screen has it start.
+        let away = rt.paint.leaving.id.and_then(|id| rt.scene.store().track_id(id, rune_motion::prop::OFFSET));
         if let Effects::One(Effect::Delay(late, starts)) = self.step(Event::Present(done)) {
+            let mut kept: Vec<TrackId>;
+            let starts = if away.is_some_and(|away| starts.contains(&away)) {
+                kept = starts.iter().copied().filter(|id| Some(*id) != away).collect();
+                &mut kept[..]
+            } else {
+                starts
+            };
             rt.scene
                 .store_mut()
                 .delay(starts, late * f64::from(rt.time_scale));

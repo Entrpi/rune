@@ -419,10 +419,14 @@ impl SurfaceTexture {
 
     /// Presents this drawable via the native Metal queue (`MTLCommandBuffer::presentDrawable:`
     /// or synchronous Core Animation transaction).
-    pub fn present(mut self) {
-        if let (Some(queue), Some(output)) = (self.queue.take(), self.output.take()) {
-            queue.present_direct(&output);
-        }
+    pub fn present(self) { let _ = self.present_shown(); }
+
+    /// [`Self::present`], and whether the drawable was handed to the screen. It isn't when the window
+    /// was hidden meanwhile, or the device was lost.
+    #[must_use]
+    pub fn present_shown(mut self) -> bool {
+        let (Some(queue), Some(output)) = (self.queue.take(), self.output.take()) else { return false };
+        queue.present_direct(&output)
     }
 }
 

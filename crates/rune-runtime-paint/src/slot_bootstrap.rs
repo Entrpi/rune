@@ -498,6 +498,7 @@ static IN_CRATE_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     paint_keep_stats,
     last_frame_exec_path,
     last_frame_paint_passes,
+    moving: crate::runtime::paint::leaving::moving,
     #[cfg(any(test, feature = "test-helpers"))]
     keep_track_reasons,
     begin_frame_telemetry,

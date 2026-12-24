@@ -122,8 +122,12 @@ fn arm_window_part_damage(
             corners,
         );
     }
+    #[cfg(target_os = "macos")]
+    let moving_whole = l.native.moving.needs_whole();
+    #[cfg(not(target_os = "macos"))]
+    let moving_whole = false;
     #[cfg(not(target_arch = "wasm32"))]
-    if super::can_prepare_unchanged_present_blit(
+    if !moving_whole && super::can_prepare_unchanged_present_blit(
         host.app.as_ref(), !host.after_presented.is_empty(), l, gpu, renderer, &drawable.texture, corners, has_alpha, looped, target_format, size,
     ) {
         l.damage.synthetic_present = true;
@@ -256,6 +260,8 @@ fn arm_window_part_damage(
                 spatial_hints_usable,
             ) {
                 Some("spatial")
+            } else if moving_whole {
+                Some("moving group")
             } else if dirty_images.is_whole() {
                 Some("image")
             } else if surface_whole {

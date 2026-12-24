@@ -47,6 +47,17 @@ pub(crate) fn should_probe_macos_stale_system_cover(event: &WindowEvent) -> bool
     was_covered && !now_covered
 }
 
+/// Events that are about what is under a point.
+#[cfg(target_os = "macos")]
+fn points_at(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            | WindowEvent::RotationGesture { .. } | WindowEvent::DoubleTapGesture { .. } | WindowEvent::Touch(_)
+            | WindowEvent::HoveredFile(_) | WindowEvent::DroppedFile(_)
+    )
+}
+
 impl Host {
     #[doc(hidden)] pub fn handle_window_event(
         &mut self,
@@ -54,6 +65,19 @@ impl Host {
         id: WindowId,
         event: WindowEvent,
     ) {
+        #[cfg(target_os = "macos")]
+        if points_at(&event) && self.win.as_ref().is_some_and(|w| w.window.id() == id) {
+            // The system may have moved a group on since the last frame, or back then while the app was
+            // busy. The event is about where it was when the event was made.
+            let Some(was) = self.put_group(crate::input::time::current()) else { return };
+            self.window_event(event_loop, id, event);
+            self.put_group_back(was);
+            return;
+        }
+        self.window_event(event_loop, id, event);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if self.win.as_ref().is_none_or(|w| w.window.id() != id) {
             return;
         }

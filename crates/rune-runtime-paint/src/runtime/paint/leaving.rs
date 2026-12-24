@@ -7,32 +7,11 @@ use rune_motion::{NodeId, Path, PropId, Vec2, prop};
 use rune_present::away::Home;
 use rune_runtime::runtime::motion::props as rp;
 use rune_runtime::runtime::paint::damage_emit::{EMPTY_LOCAL_BOUNDS, UNBOUNDED_LOCAL_BOUNDS};
+use rune_runtime::runtime::paint::leaving::{Moving, Picture};
 use rune_runtime::runtime::{AnimSource, RuntimeCore};
 
 use super::keep::cycle::dot_cycle::instance_overlaps_rect;
 use crate::render::MAX_SPATIAL_NODES;
-
-/// A group's picture: what it draws at offset zero, in the window's pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Picture {
-    /// Its scope in the frame's spatial table.
-    pub sid: u16,
-    /// What it covers at offset zero that can ever be seen on its way.
-    pub crop: [i32; 4],
-    /// The window's part it is seen in.
-    pub clip: [f32; 4],
-    /// Changes with anything it draws.
-    pub content: u64,
-}
-
-/// What moves in the frame just painted.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Moving {
-    /// The one group that moves by its own offset, or the one asked about, and whether it could go.
-    pub group: Option<(NodeId, Result<Picture, Home>)>,
-    /// Something else moves that belongs with it, or might.
-    pub others: bool,
-}
 
 /// Motion that changes how something looks where it is, so it doesn't have to keep step with a group
 /// that moves: while the app is busy it holds, as it does without one.

@@ -617,6 +617,8 @@ impl FrameHost for WindowFrame<'_> {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
         let virtual_clock = self.host.virtual_clock_enabled();
+        #[cfg(target_os = "macos")]
+        self.moving_before_step(frame_time);
         let mut loop_patched = LoopPatchedGuard::take();
         let stepped = if self.state.frame_decision
             == crate::window::surface::FrameDecision::LoopOnly
