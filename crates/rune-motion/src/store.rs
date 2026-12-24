@@ -23,6 +23,7 @@ use crate::value::{Animatable, MAX_LANES, lanes};
 mod clock;
 mod compact;
 mod lanes;
+mod path;
 mod raw;
 mod started;
 mod tracks;

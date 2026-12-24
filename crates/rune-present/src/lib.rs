@@ -7,6 +7,8 @@
 pub mod pose;
 mod types;
 
+pub mod away;
+
 pub mod pacing;
 #[doc(hidden)]
 pub mod timing;

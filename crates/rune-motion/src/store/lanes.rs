@@ -243,7 +243,7 @@ impl AnimationStore {
         }
     }
 
-    fn activate(&mut self, t: usize) {
+    pub(super) fn activate(&mut self, t: usize) {
         if self.t_slot[t] == NONE {
             self.t_slot[t] = self.active.len() as u32;
             self.active.push(t as u32);

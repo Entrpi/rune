@@ -43,6 +43,7 @@ mod looping;
 pub mod math;
 #[cfg(test)]
 mod numerical_tests;
+mod path;
 mod playback;
 mod props;
 mod rate;
@@ -98,6 +99,8 @@ pub use playback::AnimLoop;
 pub use playback::AnimPlayback;
 pub use playback::PlaybackClock;
 pub use playback::PlaybackSample;
+pub use path::NoPath;
+pub use path::Path;
 pub use props::NodeId;
 pub use props::Prop;
 pub use props::PropClass;
