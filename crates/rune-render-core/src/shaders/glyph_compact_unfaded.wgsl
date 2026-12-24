@@ -65,10 +65,19 @@ fn vs_glyph_compact_unfaded(i: In) -> Out {
     let sid = select(0u, raw_sid, raw_sid < 256u);
     let style = style_block.styles[min(style_idx, 63u)];
     var rect_xy = i.rect.xy;
+    var uv_origin = vec2<f32>(i.uv_origin);
     var eff_clip = style.clip;
     if (sid != 0u) {
         let sn = spatial.nodes[sid];
-        rect_xy = rect_xy + sn.offset;
+        // Glide phases (SPATIAL_FLAG_PHASES), as `shader.wgsl` picks them.
+        if ((sn.sp_meta & 64u) != 0u) {
+            let quarters = floor(sn.offset * 4.0 + vec2<f32>(0.5));
+            let whole = floor(quarters * 0.25);
+            rect_xy = rect_xy + whole;
+            uv_origin = uv_origin + (quarters - whole * 4.0) * i.rect.zw;
+        } else {
+            rect_xy = rect_xy + sn.offset;
+        }
         let shifted_clip = vec4<f32>(
             select(style.clip.x, style.clip.x + sn.offset.x, abs(style.clip.x) < 1.0e6),
             select(style.clip.y, style.clip.y + sn.offset.y, abs(style.clip.y) < 1.0e6),
@@ -103,7 +112,7 @@ fn vs_glyph_compact_unfaded(i: In) -> Out {
 
     var o: Out;
     o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
-    o.rect_uv = vec4<f32>(rect_xy, vec2<f32>(i.uv_origin));
+    o.rect_uv = vec4<f32>(rect_xy, uv_origin);
     o.fill = style.fill;
     o.clip = eff_clip;
     o.gamma = style.gamma_and_pad.x;

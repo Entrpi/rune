@@ -20,9 +20,22 @@ fn card(s: &Card, _: &mut Cx<Card>) -> El {
     )
 }
 
+/// What the renderer draws: every instance in window coordinates, its scope's offset applied.
+fn drawn(rt: &Runtime<Card>) -> Vec<crate::render::Instance> {
+    let nodes = rt.spatial_nodes();
+    rt.instances.iter().map(|i| {
+        let (o, clip) = nodes.get(usize::from(i.spatial_id())).map_or(([0.0; 2], crate::render::NO_CLIP), |n| (n.offset, n.clip));
+        let mut i = i.with_spatial_id(0);
+        (i.rect[0], i.rect[1]) = (i.rect[0] + o[0], i.rect[1] + o[1]);
+        if i.kind() == Some(crate::render::Kind::Glyph) && i.radii[3] > 0.0 { (i.radii[0], i.radii[1]) = (i.radii[0] + o[0], i.radii[1] + o[1]); }
+        if i.clip == crate::render::NO_CLIP { i.clip = clip; }
+        i
+    }).collect()
+}
+
 /// The card's drawn top-left (device px).
 fn card_at(rt: &Runtime<Card>) -> [f32; 2] {
-    let r = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).expect("the card's fill").rect;
+    let r = drawn(rt).iter().find(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0).expect("the card's fill").rect;
     [r[0], r[1]]
 }
 
@@ -32,7 +45,7 @@ fn ink_at(rt: &Runtime<Card>) -> [f32; 2] {
     let atlas = &rt.text.atlas;
     let size = crate::text::ATLAS_SIZE as usize;
     let (mut sum, mut at) = (0.0f64, [0.0f64; 2]);
-    for i in rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
+    for i in drawn(rt).iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)) {
         if i.radii[3] > 0.0 {
             let z = i.radii[3];
             let (rec, hint, radius) = (i.border[0] as u32, i.border[1] as u32, i.border[2]);
@@ -134,7 +147,7 @@ fn a_glide_lands_on_the_resting_frame() {
     }
     let mut still = Runtime::new(Card { at: [0.7, -1.3], spring: 0.3 }, card, (240.0, 120.0), Env::new(true, 2.0));
     still.frame(0.0);
-    let bytes = |rt: &Runtime<Card>| bytemuck::cast_slice::<_, u8>(&rt.instances).to_vec();
+    let bytes = |rt: &Runtime<Card>| bytemuck::cast_slice::<_, u8>(&drawn(rt)).to_vec();
     assert!(bytes(&rt) == bytes(&still), "the landed card draws as a still one");
 }
 

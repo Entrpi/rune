@@ -115,9 +115,19 @@ fn base_vs(i: In) -> Out {
         }
     }
     var sp_off = vec2<f32>(0.0);
+    var o_rect = i.rect;
+    var o_uv = i.uv;
     if (sid != 0u) {
         let sn = spatial.nodes[sid];
         sp_off = sn.offset;
+        // A glyph that carries its glide phases (SPATIAL_FLAG_PHASES) sits on a whole pixel and
+        // samples the box of its quarter; the fragment stage still subtracts the node's offset.
+        if ((sn.sp_meta & 64u) != 0u && kind > 1.5 && kind < 2.5 && !rotated_quad && i.uv.z == 0.0 && i.radii.w == 0.0) {
+            let quarters = floor(sn.offset * 4.0 + vec2<f32>(0.5));
+            sp_off = floor(quarters * 0.25);
+            o_rect = vec4<f32>(i.rect.xy + (sp_off - sn.offset), i.rect.zw);
+            o_uv = vec4<f32>(i.uv.xy + (quarters - sp_off * 4.0) * i.rect.zw, i.uv.zw);
+        }
         if (!(sn.opacity > 0.0)) {
             hi = lo;
         } else if (!rotated_quad && quad_finite) {
@@ -161,12 +171,12 @@ fn base_vs(i: In) -> Out {
     let local = screen - projection.xy;
     o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
     o.p = p;
-    o.rect = i.rect;
+    o.rect = o_rect;
     o.radii = i.radii;
     o.fill = i.fill;
     o.border = i.border;
     o.params = vec4<f32>(i.params.x, kind, i.params.z, i.params.w);
-    o.uv = i.uv;
+    o.uv = o_uv;
     o.clip = i.clip;
     o.fade = i.fade;
     o.spatial_id = sid;

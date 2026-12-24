@@ -89,9 +89,16 @@ fn vs_glyph_compact(i: In) -> Out {
         }
     }
     var sp_off = vec2<f32>(0.0);
+    var rect_uv = vec4<f32>(i.rect.xy, vec2<f32>(i.uv_origin));
     if (sid != 0u) {
         let sn = spatial.nodes[sid];
         sp_off = sn.offset;
+        // Glide phases (SPATIAL_FLAG_PHASES), as `shader.wgsl` picks them.
+        if ((sn.sp_meta & 64u) != 0u) {
+            let quarters = floor(sn.offset * 4.0 + vec2<f32>(0.5));
+            sp_off = floor(quarters * 0.25);
+            rect_uv = rect_uv + vec4<f32>(sp_off - sn.offset, (quarters - sp_off * 4.0) * i.rect.zw);
+        }
         if (!(sn.opacity > 0.0)) {
             hi = lo;
         } else if (quad_finite) {
@@ -119,7 +126,7 @@ fn vs_glyph_compact(i: In) -> Out {
 
     var o: Out;
     o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
-    o.rect_uv = vec4<f32>(i.rect.xy, vec2<f32>(i.uv_origin));
+    o.rect_uv = rect_uv;
     o.fill = style.fill;
     o.clip = style.clip;
     o.gamma = style.gamma_and_pad.x;

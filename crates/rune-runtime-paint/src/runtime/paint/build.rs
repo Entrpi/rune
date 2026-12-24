@@ -455,8 +455,11 @@ impl PaintBuildCoreExt for RuntimeCore {
             let cur_pinh_scale = self.paint.inh_mod_of(&pinh).scale;
             let no_off_snap = vr.is_some_and(|r| r.no_offset_snap)
                 && can_snap && !is_flight && unscaled && pc_snap_layer == 0 && (cur_pinh_scale - 1.0).abs() <= 1e-5 && pc_anchor_eq;
+            // Its scope carries its offset, so it and everything inside paint as if it had none.
+            let scoped_offset = self.paint.spatial.is_offset_scope_owner(i);
+            own_offset_snapped |= scoped_offset;
             let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree, &self.motion, self.reduced_motion, i);
-            if !self_contained && !no_off_snap && can_snap && !is_flight
+            if !self_contained && !no_off_snap && !scoped_offset && can_snap && !is_flight
                 && unscaled
                 && pc_snap_layer == 0
                 && (cur_pinh_scale - 1.0).abs() <= 1e-5

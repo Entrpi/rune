@@ -232,6 +232,34 @@ impl TextSystem {
         self.raster.set_glide(glide);
     }
 
+    /// Places the glyphs from here on with all their glide phases along the axes set.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_phases(&mut self, phases: [bool; 2]) {
+        self.raster.set_phases(phases);
+    }
+
+    /// Lets a new frame draw its share of glide phases.
+    #[doc(hidden)]
+    #[inline]
+    pub fn begin_phases(&mut self) {
+        self.raster.begin_phases();
+    }
+
+    /// Whether glyphs went without their phases since this was last asked.
+    #[doc(hidden)]
+    #[inline]
+    pub fn take_phases_short(&mut self) -> bool {
+        self.raster.take_phases_short()
+    }
+
+    /// Whether glyphs can carry their glide phases ([`Self::set_phases`]).
+    #[doc(hidden)]
+    #[inline]
+    pub fn carries_phases(&mut self) -> bool {
+        self.raster.carries_phases(&self.atlas, self.smoothing)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn push_glyph(

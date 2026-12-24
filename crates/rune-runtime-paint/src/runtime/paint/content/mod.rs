@@ -73,9 +73,19 @@ impl PaintContentCoreExt for RuntimeCore {
         self.paint_content_inner(i, b, SelRanges::Unsorted(sel_ranges), mark_ranges, glyph_count)
     }
 
-    fn push_icon(&mut self, inst: Instance) {
+    fn push_icon(&mut self, mut inst: Instance) {
+        filter_in_phases(&self.paint, &mut inst);
         if self.paint.paint_rank.is_some() && inst.uv[2] > 0.0 { self.paint.icon_aprons.push(apron_key(&inst)); }
         self.instances.push(inst);
+    }
+}
+
+/// Under a node whose glyphs carry their phases an icon has one mask: it moves between pixels
+/// filtered, as an icon gliding by itself does, and draws its own texels on whole ones.
+#[inline]
+pub(crate) fn filter_in_phases(paint: &state::PaintState, inst: &mut Instance) {
+    if inst.uv[2] == 0.0 && inst.radii[3] == 0.0 && paint.spatial.cur_phases() != [false; 2] {
+        (inst.uv[2], inst.uv[3]) = (inst.rect[2], inst.rect[3]);
     }
 }
 
@@ -133,7 +143,9 @@ impl PaintContentInner for RuntimeCore {
         );
         let group = group_lit(&self.scene, self.tree.node(i), b.group);
         self.paint_box_shape_and_pixels(i, &b);
-        if let (Some((ic, _)), Some(tc)) = (self.tree.node(i).vis.icon.clone(), text_color) {
+        let phases = self.paint.spatial.cur_phases();
+        self.text.set_phases(phases);
+        let start = if let (Some((ic, _)), Some(tc)) = (self.tree.node(i).vis.icon.clone(), text_color) {
             crate::runtime::hooks::paint_leaf_icon(self, i, &b, &ic, group, tc);
             None
         } else if self.tree.node(i).text_spec().is_some_and(|t| t.positioned().is_some()) {
@@ -144,11 +156,18 @@ impl PaintContentInner for RuntimeCore {
             }
             Some(text_start)
         } else if self.tree.node(i).text().is_some() && self.tree.node(i).text_layout().is_some() {
-            let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };
+            let (Some(tc), Some(lfx)) = (text_color, link_fx) else { self.text.set_phases([false; 2]); return None };
             text::paint_leaf_text_with(self, i, &b, group, tc, lfx, sel_ranges, mark_ranges, glyph_count)
         } else {
             None
+        };
+        self.text.set_phases([false; 2]);
+        if phases != [false; 2] && self.text.take_phases_short() {
+            self.paint.spatial.wait_for_phases();
+            if let Some(glides) = self.paint.pixel_snap.get_mut() { glides.restore(); }
+            self.paint.keep.or_insert().recording = false;
         }
+        start
     }
 }
 

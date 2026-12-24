@@ -528,6 +528,11 @@ impl Atlas {
         self.missed
     }
 
+    /// Counts a glyph left out of its text, so nothing caches that text as complete.
+    pub(crate) fn note_miss(&mut self) {
+        self.missed = self.missed.wrapping_add(1);
+    }
+
     /// Whether any glyph/icon placement overflowed (`Unplaced`) in the current frame.
     #[doc(hidden)]
     #[inline]
@@ -687,7 +692,7 @@ impl crate::raster::RasterState {
             self.outline_gliding,
         )
             .hash(&mut h);
-        self.glide.map(f32::to_bits).hash(&mut h);
+        (self.glide.map(f32::to_bits), self.phases).hash(&mut h);
         self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
         h.finish()
     }
@@ -705,7 +710,7 @@ impl crate::raster::RasterState {
             self.outline_gliding,
         )
             .hash(&mut h);
-        self.glide.map(f32::to_bits).hash(&mut h);
+        (self.glide.map(f32::to_bits), self.phases).hash(&mut h);
         self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
         h.finish()
     }

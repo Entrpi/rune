@@ -418,6 +418,10 @@ impl TextSystem {
     pub fn apple_pipeline(&self) -> ApplePipeline { self.apple_pipeline }
     pub fn set_apple_pipeline(&mut self, pipeline: ApplePipeline) { self.apple_pipeline = pipeline; }
     pub fn set_glide(&mut self, _glide: [f32; 2]) {}
+    pub fn set_phases(&mut self, _phases: [bool; 2]) {}
+    pub fn carries_phases(&mut self) -> bool { false }
+    pub fn begin_phases(&mut self) {}
+    pub fn take_phases_short(&mut self) -> bool { false }
 
     pub fn draws_outlines(&self) -> bool { false }
     pub fn keep_outline_moving(&mut self, _node: u64) {}

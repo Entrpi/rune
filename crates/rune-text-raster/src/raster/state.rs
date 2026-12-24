@@ -5,6 +5,8 @@ use rune_core::HashMap as FxHashMap;
 use rune_core::color::Color;
 use rune_image::pixels::Pixels;
 
+use crate::atlas::place::PHASES_A_FRAME;
+
 use super::apple_hvgl::Faces as HvglFaces;
 use super::color_glyph::ColorFaces;
 use super::coretext_match;
@@ -65,6 +67,12 @@ pub struct RasterState {
     pub windows: windows::Rasterizer,
     /// Device px `[x, y]` the next glyphs glide from their resting pixel (`set_glide`).
     pub glide: [f32; 2],
+    /// The axes `[x, y]` the next glyphs carry every glide phase on, for a spatial node that picks one
+    /// (`set_phases`, `SPATIAL_FLAG_PHASES`).
+    pub phases: [bool; 2],
+    /// Glide phases that may still be drawn this frame, and whether some glyph wanted more.
+    pub phase_room: u16,
+    pub phases_short: bool,
     /// How the glyphs placed next draw (`begin_text`, `set_emit`).
     pub emit: outline::Emit,
     /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
@@ -111,6 +119,9 @@ impl RasterState {
             apple: Default::default(),
             windows: Default::default(),
             glide: [0.0; 2],
+            phases: [false; 2],
+            phase_room: PHASES_A_FRAME,
+            phases_short: false,
             emit: outline::Emit::Atlas,
             outline_gliding: true,
             glyph_effect: None,
@@ -310,7 +321,7 @@ impl RasterState {
             self.outline_gliding,
         )
             .hash(&mut h);
-        self.glide.map(f32::to_bits).hash(&mut h);
+        (self.glide.map(f32::to_bits), self.phases).hash(&mut h);
         self.glyph_effect.map(GlyphEffect::key_bits).hash(&mut h);
         h.finish()
     }
@@ -327,7 +338,7 @@ impl RasterState {
         } else {
             smoothing
                 .outline_key()
-                .map_or_else(|| self.apple.key(), |k| k | bgr)
+                .map_or_else(|| self.apple.key() | crate::atlas::place::phases_key(self.phases), |k| k | bgr)
         }
     }
 

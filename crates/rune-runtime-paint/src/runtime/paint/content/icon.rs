@@ -295,7 +295,8 @@ impl IconPaint<'_> {
         }
         let IconPaint { ref mut text, ref mut paint, ref mut instances, o, srgb, clip, fade, .. } = *self;
         if let Some(q) = text.icon_quad(icon, px, at) {
-            let inst = icon_inst(&q, at, drawn, 0.0, premul(fg, o, srgb), clip, fade);
+            let mut inst = icon_inst(&q, at, drawn, 0.0, premul(fg, o, srgb), clip, fade);
+            super::filter_in_phases(paint, &mut inst);
             if paint.paint_rank.is_some() && inst.uv[2] > 0.0 {
                 paint.icon_aprons.push(apron_key(&inst));
             }
@@ -372,7 +373,8 @@ impl IconPaint<'_> {
             }
             crate::text::AnimState::Finished => {}
         }
-        let inst = icon_inst(&anim.quad, at, draw_side, turn, premul(color, o, srgb), clip, fade);
+        let mut inst = icon_inst(&anim.quad, at, draw_side, turn, premul(color, o, srgb), clip, fade);
+        super::filter_in_phases(paint, &mut inst);
         let slot_index = instances.len();
         if paint.paint_rank.is_some() && inst.uv[2] > 0.0 {
             paint.icon_aprons.push(apron_key(&inst));
