@@ -1,0 +1,1 @@
+- macOS: input reaches the app as it happens. In apps built with the macOS 26 SDK or later, AppKit held each event until the main display's next refresh, so a drag on a 120 Hz screen beside a 60 Hz main display moved 60 times a second, and input was up to 16.7 ms old before the app saw it. `-NSApplicationUpdateCycleEnabled YES` brings AppKit's own timing back.
