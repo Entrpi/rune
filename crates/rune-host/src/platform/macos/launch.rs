@@ -282,9 +282,10 @@ fn is_main_thread() -> bool {
 
 /// As the event loop starts, before `NSApplication.shared`. In an app built with the macOS 26 SDK
 /// or later, AppKit hands out events only once per update cycle: each waits for the main display's
-/// next refresh, whatever screen its window is on. Beside a 60 Hz main display a drag on a 120 Hz
-/// screen then moves 60 times a second, and input is up to 16.7 ms old before the app sees it.
-/// Rune draws on its own display link, so it has no use for that cycle and takes events as they come.
+/// next refresh, whatever screen its window is on, and the main thread's display links tick no
+/// faster. Beside a 60 Hz main display a window on a 120 Hz screen then draws 60 frames a second
+/// (#11542), and input is up to 16.7 ms old before the app sees it. Rune draws on its own display
+/// link, so it has no use for that cycle and takes events as they come.
 ///
 /// AppKit's switch for it isn't documented; where it does nothing, events wait as before. A
 /// registered default: the user's own setting and `-NSApplicationUpdateCycleEnabled YES` still win.
