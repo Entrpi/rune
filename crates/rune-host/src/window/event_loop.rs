@@ -231,7 +231,10 @@ fn run_configured(
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
     #[cfg(target_os = "macos")]
-    crate::platform::macos::launch::ignore_saved_windows();
+    {
+        crate::platform::macos::launch::ignore_saved_windows();
+        crate::platform::macos::launch::take_events_at_once();
+    }
     // Beside AppKit's start: whether there is a window server session to launch in (read below,
     // before the loop runs), and what AppKit would otherwise wait for on this thread.
     #[cfg(target_os = "macos")]
