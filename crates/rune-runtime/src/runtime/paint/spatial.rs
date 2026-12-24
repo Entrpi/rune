@@ -15,6 +15,7 @@ use rune_el::runtime::rect::intersect;
 use rune_motion::NodeId;
 use rune_paint::{MAX_SPATIAL_NODES, NO_CLIP, SPATIAL_FLAG_EXEMPT_FADE, SPATIAL_FLAG_PHASES, SpatialNode, pack_clip_radii, pack_fade};
 
+#[doc(hidden)] pub mod at_time;
 mod fade;
 #[doc(hidden)] pub mod rigid;
 #[doc(hidden)] pub use rigid::{OffsetScopes, offset_scopes, MAX_PROMOTED_RIGID, MAX_RIGID_TOTAL_CHILDREN, PromotedRigid, RIGID_PROMOTE_TTL, SpatialRigidChild, SpatialRigidScope, SpatialRigidState};

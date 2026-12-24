@@ -78,6 +78,22 @@ impl Path {
     /// When it has come to rest.
     pub fn end(&self) -> f64 { self.moving().map(|l| l.end).fold(f64::NEG_INFINITY, f64::max) }
 
+    /// The box it stays in from `from` on, as its least and greatest corner.
+    pub fn extent(&self, from: f64) -> (Vec2, Vec2) {
+        let (from, first) = (from.max(self.start()), self.at(from));
+        let (mut lo, mut hi) = (first, first);
+        let mut see = |v: Vec2| {
+            (lo.x, lo.y) = (lo.x.min(v.x), lo.y.min(v.y));
+            (hi.x, hi.y) = (hi.x.max(v.x), hi.y.max(v.y));
+        };
+        see(self.target());
+        // A spring swings at most a few times on its way, so close enough steps miss little of a peak.
+        const STEPS: u32 = 96;
+        let step = (self.end() - from) / f64::from(STEPS);
+        if step.is_finite() && step > 0.0 { for k in 0..STEPS { see(self.at(from + f64::from(k) * step)); } }
+        (lo, hi)
+    }
+
     /// The same motion `by` seconds later.
     #[must_use]
     pub fn later(mut self, by: f64) -> Self {

@@ -32,6 +32,8 @@ pub use rune_runtime::runtime::paint::{
 #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
 #[path = "paint/reclip/rest.rs"]
 #[doc(hidden)] pub mod keep_rest;
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[doc(hidden)] pub mod leaving;
 #[doc(hidden)] pub mod native_view;
 #[doc(hidden)] pub mod pixel_snap;
 #[doc(hidden)] pub mod quads;

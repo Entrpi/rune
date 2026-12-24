@@ -1,0 +1,148 @@
+//! Which moving group the window may give away, what its picture is, and input at an earlier time.
+
+#![forbid(unsafe_code)]
+
+use rune_motion::{NodeId, Vec2, prop};
+use rune_present::away::Home;
+use rune_runtime::runtime::paint::spatial::{OffsetScopes, rigid::TEST_OFFSET_SCOPES};
+use rune_runtime_paint::runtime::paint::leaving::{Picture, moving};
+
+use crate::{Color, Cx, El, Env, FontSmoothing, Live, Runtime, Spring, TextStyle, Tx, col, el, text};
+
+const SPRING: Spring = Spring::new(0.4, 0.0);
+const SIZE: (f32, f32) = (400.0, 300.0);
+
+struct State { x: Live<[f32; 2]>, y: Live<[f32; 2]>, scene: &'static str, pressed: Vec<usize>, n: usize }
+
+fn grey(v: f32) -> Color { Color { r: v, g: v, b: v, a: 1.0 } }
+
+fn view(s: &State, _: &mut Cx<State>) -> El {
+    let back = el().w_full().h_full().fill(grey(0.05));
+    let rows = |n: usize| (0..n).fold(col().w_full(), |c, i| {
+        c.child(el().key(format!("r{i}")).w_full().h(20.0).child(text(format!("row {i} signal {}", if i == 1 { s.n } else { 0 })).font(TextStyle::new(12.0, 400.0)))
+            .on_press(move |s: &mut State, _: &mut Tx| s.pressed.push(i)))
+    });
+    let away = |e: El| e.key("group").live_offset(s.x.smooth(SPRING));
+    let card = || el().absolute(30.0, 40.0).size(80.0, 50.0).radius(8.0).fill(grey(0.7));
+    let list = |n| away(rows(n).absolute(20.0, 20.0).size(200.0, 20.0 * n as f32));
+    match s.scene {
+        "rows" => back.child(list(6)),
+        "card" => back.child(away(card())),
+        "clipped" => back.child(el().absolute(20.0, 20.0).size(200.0, 60.0).key("clip").clip_y().child(away(rows(6).absolute(0.0, 0.0).size(200.0, 120.0)))),
+        "covered" => back.child(list(6)).child(el().absolute(60.0, 170.0).size(50.0, 30.0).fill(grey(0.3))),
+        "beside" => back.child(list(6)).child(el().absolute(260.0, 100.0).size(50.0, 30.0).fill(grey(0.3))),
+        "long" => back.child(list(200)),
+        "snaps" => back.child(away(card()).motion_snaps()),
+        "two" => back.child(list(3)).child(el().absolute(260.0, 40.0).size(80.0, 50.0).fill(grey(0.4)).key("other").live_offset(s.y.smooth(SPRING))),
+        "hover" => back.child(list(3)).child(el().absolute(260.0, 40.0).size(80.0, 50.0).fill(grey(0.4)).key("button").hover(grey(0.9)).on_press(|_: &mut State, _: &mut Tx| {})),
+        _ => unreachable!(),
+    }
+}
+
+fn new(scene: &'static str, scale: f32) -> Runtime<State> {
+    TEST_OFFSET_SCOPES.with(|c| c.set(Some(OffsetScopes::Glide)));
+    let mut rt = Runtime::new(State { x: Live::new([0.0, 0.0]), y: Live::new([0.0, 0.0]), scene, pressed: Vec::new(), n: 0 }, view, SIZE, Env::new(true, scale));
+    rt.set_font_smoothing(FontSmoothing::On);
+    for _ in 0..3 { rt.frame(1.0 / 60.0); }
+    rt
+}
+
+/// Sends the group to `to`, on offer, and returns what the first frame says of it.
+fn first(rt: &mut Runtime<State>, to: [f32; 2]) -> (NodeId, Result<Picture, Home>, bool) {
+    rt.core_mut().paint.leaving.offered = true;
+    rt.state.x.set(to);
+    rt.frame(1.0 / 120.0);
+    let m = moving(rt.core(), None, 0.0);
+    let (id, picture) = m.group.expect("a group moves");
+    (id, picture, m.others)
+}
+
+#[test]
+fn a_group_can_go_with_its_first_frame_and_its_picture_stays_the_same_on_the_way() {
+    for scene in ["rows", "card", "clipped", "beside"] { for scale in [1.0, 1.25, 2.0] {
+        let mut rt = new(scene, scale);
+        assert_eq!(moving(rt.core(), None, 0.0).group, None, "{scene}: at rest");
+        let (id, picture, others) = first(&mut rt, [0.0, 90.0]);
+        let picture = picture.unwrap_or_else(|why| panic!("{scene} at {scale}: {why:?}"));
+        assert!(!others, "{scene}");
+        rt.core_mut().paint.leaving.id = Some(id);
+        let path = rt.core().scene.store().path(id, prop::OFFSET, 0.0).unwrap();
+        let mut frames = 0;
+        while rt.core().scene.store().is_animating(id, prop::OFFSET) {
+            rt.frame(1.0 / 120.0);
+            let now = rt.core().scene.store().now();
+            let Some((_, Ok(p))) = moving(rt.core(), Some((id, &path)), now).group else { break };
+            assert_eq!((p.sid, p.content, p.clip), (picture.sid, picture.content, picture.clip), "{scene} at {scale}, frame {frames}");
+            frames += 1;
+        }
+        assert!(frames > 30, "{scene} at {scale}: {frames}");
+        // What the picture holds covers the group, and no more than it.
+        let [x0, y0, x1, y1] = picture.crop.map(|v| v as f32 / scale);
+        let (w, h) = match scene { "card" => (80.0, 50.0), "clipped" => (200.0, 60.0), _ => (200.0, 120.0) };
+        assert!(x1 - x0 <= w + 6.0 && y1 - y0 <= h + 6.0 && x1 > x0 && y1 > y0, "{scene} at {scale}: {:?}", picture.crop);
+        if scene == "card" { assert!(x1 - x0 >= w && y1 - y0 >= h, "{:?}", picture.crop); }
+    } }
+}
+
+#[test]
+fn what_cannot_go_says_why() {
+    let why = |scene, to| first(&mut new(scene, 1.0), to).1.unwrap_err();
+    assert_eq!(why("covered", [0.0, 90.0]), Home::Covered);
+    assert_eq!(why("long", [0.0, -3000.0]), Home::Unpainted);
+    assert_eq!(why("snaps", [0.0, 90.0]), Home::Kind);
+    // The pane is out of its way: the same group goes when it doesn't pass there.
+    assert!(first(&mut new("covered", 1.0), [120.0, 0.0]).1.is_ok());
+    assert!(first(&mut new("long", 1.0), [0.0, -200.0]).1.is_ok());
+}
+
+#[test]
+fn another_motion_counts_only_when_it_moves_something() {
+    let mut rt = new("two", 1.0);
+    rt.state.y.set([0.0, 60.0]);
+    assert!(first(&mut rt, [0.0, 90.0]).2, "another box moves");
+    let mut rt = new("hover", 1.0);
+    rt.pointer_move(300.0, 60.0);
+    rt.frame(1.0 / 120.0);
+    let (_, picture, others) = first(&mut rt, [0.0, 90.0]);
+    assert!(picture.is_ok() && !others, "a button that lights up stays where it is: {picture:?} {others}");
+}
+
+#[test]
+fn a_change_of_what_it_shows_shows() {
+    let mut rt = new("rows", 1.0);
+    let (id, picture, _) = first(&mut rt, [0.0, 90.0]);
+    rt.core_mut().paint.leaving.id = Some(id);
+    rt.state.n = 7;
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    let now = moving(rt.core(), None, 0.0).group.unwrap().1;
+    assert!(now.is_err() || now != picture, "it goes home, or its picture is another: {now:?}");
+}
+
+#[test]
+fn input_finds_a_group_where_it_was_and_leaves_no_trace() {
+    for scene in ["rows", "clipped"] { for scale in [1.0, 1.5] {
+        // The same group, simply put there.
+        let there = |at: f32| { let mut rt = new(scene, scale); rt.state.x.snap([0.0, at]); for _ in 0..3 { rt.frame(1.0 / 60.0); } rt };
+        let mut rt = new(scene, scale);
+        let (id, _, _) = first(&mut rt, [0.0, 90.0]);
+        for _ in 0..12 { rt.frame(1.0 / 120.0); }
+        let before: Vec<_> = rt.core().paint.spatial.nodes().iter().map(|n| (n.offset.map(f32::to_bits), n.clip.map(f32::to_bits), n.meta)).collect();
+        for at in [0.0, 13.0, 47.0, 88.0] {
+            let still = there(at);
+            let put = Vec2::new(0.0, at);
+            let was = rt.core_mut().paint.spatial.put_group(id, put, scale).expect("it was elsewhere");
+            let mut hits = 0;
+            for y in 0..60 { for x in [30.0, 150.0, 260.0] {
+                let y = 3.5 + 4.7 * y as f32;
+                let (a, b) = (rt.element_at(x, y).map(|p| format!("{:?}", p.key)), still.element_at(x, y).map(|p| format!("{:?}", p.key)));
+                assert_eq!(a, b, "{scene} at {scale}, group at {at}, looking at {x}, {y}");
+                hits += usize::from(a.is_some_and(|k| k.contains('r')));
+            } }
+            assert!(hits > 5 || at > 20.0 && scene == "clipped", "{scene} at {at}: {hits}");
+            rt.core_mut().paint.spatial.put_back(was, put, scale);
+            let after: Vec<_> = rt.core().paint.spatial.nodes().iter().map(|n| (n.offset.map(f32::to_bits), n.clip.map(f32::to_bits), n.meta)).collect();
+            assert_eq!(before, after);
+        }
+    } }
+}

@@ -25,6 +25,8 @@ pub enum Home {
     MidWay,
     /// It can't be drawn by itself: glass, video, native views, whole-pixel steps.
     Kind,
+    /// What it shows changes on its way.
+    Changes,
     /// Something is painted over where it goes.
     Covered,
     /// It would uncover what was never painted.

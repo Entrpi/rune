@@ -178,9 +178,14 @@ fn open_cold(
         return false;
     }
     let target = if moving { rt.scene.store().target(id, prop::OFFSET).unwrap_or(now) } else { now };
+    // Whoever moves its picture moves the text in it, so that needs no phases, and a plain box is worth it.
+    let starts = || { let store = rt.scene.store(); store.track_id(id, prop::OFFSET).is_some_and(|t| store.started().contains(&t)) };
+    let leaves = rt.paint.leaving.takes(id, moving && starts());
     // Once its glyphs carry their phases along an axis they keep them while the scope lasts.
     let mut phases = rt.paint.spatial.prev_phases(id);
-    if moving && !steps && !rt.text.draws_outline_glides() && has_text(rt, i) {
+    if leaves {
+        phases = [false; 2];
+    } else if moving && !steps && !rt.text.draws_outline_glides() && has_text(rt, i) {
         if rt.paint.spatial.phases_wait.contains(&id) { return false; }
         if rt.host.renderer_kind.is_cpu() || !rt.text.carries_phases() || has_unphased_text(rt, i) {
             rt.paint.spatial.rigid.evict(id);
@@ -195,7 +200,7 @@ fn open_cold(
         if off(rest.x, p.rect.x, left_pt[0]) || off(rest.y, p.rect.y, left_pt[1]) || off(rest.w, p.rect.w, 0.0) || off(rest.h, p.rect.h, 0.0) { return false; }
     }
     let (sub_len, dense) = rigid::subtree_shape(rt, i);
-    if !promoted && sub_len <= 1 && !worthy_leaf { return false; }
+    if !promoted && sub_len <= 1 && !worthy_leaf && !leaves { return false; }
     let (nw, nh) = rt.tree.geom(&rt.commit.layout).size(rt.tree.node(i));
     if !(nw > 0.0 && nh > 0.0 && nw.is_finite() && nh.is_finite()) {
         rt.paint.spatial.rigid.evict(id);

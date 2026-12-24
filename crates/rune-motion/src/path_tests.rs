@@ -146,6 +146,23 @@ fn the_same_motion_is_known_at_another_time_and_a_turn_is_not_the_same() {
 }
 
 #[test]
+fn its_extent_holds_every_place_it_takes_also_past_its_goal() {
+    for spring in SPRINGS {
+        let mut s = store();
+        s.animate(N, prop::OFFSET, at(-25.0, 180.0), spring);
+        let path = s.path(N, prop::OFFSET, 0.0).unwrap();
+        for from in [0.0, 1.0, 1.08, 1.3, 9.0] {
+            let (lo, hi) = path.extent(from);
+            for k in 0..3000 {
+                let v = path.at(from + f64::from(k) * 0.001);
+                assert!(v.x >= lo.x - 0.1 && v.y >= lo.y - 0.1 && v.x <= hi.x + 0.1 && v.y <= hi.y + 0.1, "{spring:?} from {from}: {v:?} outside {lo:?} {hi:?}");
+            }
+        }
+        assert!(spring.bounce() <= 0.0 || path.extent(1.0).1.y > 180.5, "it swings past");
+    }
+}
+
+#[test]
 fn only_plain_springs_have_a_path() {
     let still = store();
     assert_eq!(still.path(N, prop::OFFSET, 0.0), Err(NoPath::Still));

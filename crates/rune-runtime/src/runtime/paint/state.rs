@@ -29,6 +29,21 @@ use super::*;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use scratch::clear_range_pool_for_test;
 
+/// What paint has to know of groups the system may move ([`rune_present::away`]).
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)] pub struct Leaving {
+    /// The window could give one away with this frame.
+    #[doc(hidden)] pub offered: bool,
+    /// The one that is away.
+    #[doc(hidden)] pub id: Option<rune_motion::NodeId>,
+}
+
+impl Leaving {
+    /// Whether `id` is painted to be shown by itself: as it is at rest, for somebody else to move. A
+    /// group on its way that `starts` with this frame may be the next to go.
+    #[doc(hidden)] pub fn takes(self, id: rune_motion::NodeId, starts: bool) -> bool { self.id == Some(id) || (self.offered && self.id.is_none() && starts) }
+}
+
 /// Retained paint-pass scratch, reuse record, drawn geometry, layer caches and per-frame paint
 /// outputs. Ordered hot-first under `#[repr(C)]` so per-node vectors (`inh_scratch`, `drawn`,
 /// `row_dy`, `row_h`, `row_mask`, `drawn_scale`, `seen`) and `pixel_snap` sit together and first
@@ -58,6 +73,8 @@ use super::*;
     #[doc(hidden)] pub native_dot_cycles: bool,
     /// macOS windowed live GPU windows offload eligible unobstructed hard-blinking carets to Core Animation.
     #[doc(hidden)] pub native_carets: bool,
+    /// The group moved by its own offset that the window leaves to the system, if any.
+    #[doc(hidden)] pub leaving: Leaving,
     /// Wayland compositor behind-window blur backs `El::system_material` elements on this
     /// transparent surface when `WindowBackdrop::None` is active.
     #[doc(hidden)] pub wayland_blur_materials: bool,
@@ -365,6 +382,7 @@ impl PaintState {
             native_materials: false,
             native_dot_cycles: false,
             native_carets: false,
+            leaving: Leaving::default(),
             wayland_blur_materials: false,
             #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,

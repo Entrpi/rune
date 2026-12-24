@@ -310,7 +310,7 @@ fn emit_gpu_dots(
     out.len() - start
 }
 
-fn instance_overlaps_rect(q: &Instance, vis: [f32; 4]) -> bool {
+pub(in crate::runtime::paint) fn instance_overlaps_rect(q: &Instance, vis: [f32; 4]) -> bool {
     // Spatial-tagged instances use content-local coords while `vis` is in window space.
     if q.spatial_id() != 0 { return true; }
     let kind = q.kind();
