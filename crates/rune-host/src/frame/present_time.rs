@@ -672,12 +672,20 @@ fn notify_present_waiters() {
         }
     }
 
-    /// Sets `shown` and wakes the app once `texture`, not presented yet, has reached the screen.
-    #[doc(hidden)] pub fn when_shown(texture: &rune_gpu::SurfaceTexture, shown: Arc<std::sync::atomic::AtomicBool>) {
+    /// Whether a picture has reached the screen, as [`when_shown`] keeps it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[repr(u8)]
+    #[doc(hidden)] pub enum Fate { Open, Shown, Dropped }
+
+    /// Sets `fate` and wakes the app once `texture`, not presented yet, has reached the screen or never will.
+    #[doc(hidden)] pub fn when_shown(texture: &rune_gpu::SurfaceTexture, fate: Arc<std::sync::atomic::AtomicU8>) {
         let handler: RcBlock<dyn Fn(NonNull<MTLDrawable>)> = RcBlock::new(move |d: NonNull<MTLDrawable>| {
             // SAFETY: Metal passes the presented drawable for the handler's duration. It has no time
             // when it was dropped.
-            if unsafe { d.as_ref() }.presented_time() > 0.0 { shown.store(true, std::sync::atomic::Ordering::Release); wake_main(); }
+            let is = if unsafe { d.as_ref() }.presented_time() > 0.0 { Fate::Shown } else { Fate::Dropped };
+            // One that was shown stays so, whatever became of a later one.
+            fate.fetch_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |was| (was != Fate::Shown as u8).then_some(is as u8)).ok();
+            wake_main();
         });
         let _ = crate::gpu::with_drawable(texture, |drawable| {
             // SAFETY: `with_drawable` borrows a live `CAMetalDrawable` (conforming to `MTLDrawable`)

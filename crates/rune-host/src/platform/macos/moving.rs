@@ -160,6 +160,9 @@ impl GroupLayers {
         self.shown = Some(shown);
     }
 
+    /// What was drawn and isn't shown never will be.
+    pub(crate) fn drop_drawn(&mut self) { self.drawn = None; }
+
     /// Goes on along `to` from `at` on.
     pub(crate) fn turn(&mut self, to: &Path, at: f64) {
         let Some(shown) = self.shown.as_mut() else { return };

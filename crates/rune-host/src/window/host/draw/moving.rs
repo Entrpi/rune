@@ -1,7 +1,7 @@
 //! A window's moving group in the hands of macOS ([`rune_present::away`], `RUNE_CA_MOTION=1`): what
 //! the window tells the state machine about each frame, and what it does with the answers.
 
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 
 use rune_core::machine::Effects;
 use rune_motion::{NodeId, Vec2, prop};
@@ -11,6 +11,7 @@ use rune_runtime::runtime::hooks::paint::moving;
 use rune_runtime::runtime::paint::leaving::Picture;
 
 use super::*;
+use crate::frame::present_time::metal::{Fate, when_shown};
 use crate::platform::macos::moving::{GroupLayers, LONGEST, Place, media_now};
 
 /// One window's moving group: who shows it, its picture, and the layers macOS moves.
@@ -25,8 +26,8 @@ use crate::platform::macos::moving::{GroupLayers, LONGEST, Place, media_now};
     made_for: ((u32, u32), f32),
     /// When a refresh of the screen is, and how long one takes.
     refresh: (f64, f64),
-    /// Set once a picture that has the group again has reached the screen.
-    shown: Arc<AtomicBool>,
+    /// What became of the pictures that have the group again ([`Fate`]).
+    fate: Arc<AtomicU8>,
     /// The window's own picture isn't what it showed last.
     whole: bool,
     /// How often a group stayed home or came back, by [`Home`], and how often one went.
@@ -47,7 +48,7 @@ const OLDEST_INPUT: f64 = 60.0;
 impl MovingGroup {
     #[doc(hidden)] pub fn new(flag: std::rc::Rc<std::cell::Cell<crate::window::shell_hooks::PresentFlag>>) -> Self {
         Self {
-            away: Away::default(), layers: GroupLayers::new(flag), picture: None, content: 0, made_for: ((0, 0), 0.0), refresh: (0.0, 0.0), shown: Arc::default(), whole: false,
+            away: Away::default(), layers: GroupLayers::new(flag), picture: None, content: 0, made_for: ((0, 0), 0.0), refresh: (0.0, 0.0), fate: Arc::default(), whole: false,
             stayed: [0; 16], went: 0, log: rune_core::env::var_os("RUNE_MOTION_LOG").is_some(),
         }
     }
@@ -68,7 +69,15 @@ impl MovingGroup {
 
     /// Before `frame` is presented: has the screen say when it shows it, if the group's layer waits for that.
     #[doc(hidden)] pub fn watch(&mut self, frame: &rune_gpu::SurfaceTexture) {
-        if self.away.lands() { crate::frame::present_time::metal::when_shown(frame, self.shown.clone()); }
+        if self.away.lands() { when_shown(frame, self.fate.clone()); }
+    }
+
+    /// Has the layer of a group that is home again go, once the screen has the window's picture of it.
+    /// Returns whether that takes another picture, as the last one was dropped.
+    #[doc(hidden)] pub fn settle(&mut self) -> bool {
+        let fate = self.fate.swap(Fate::Open as u8, Ordering::AcqRel);
+        if fate == Fate::Shown as u8 { let e = self.away.step(Event::Shown); self.act(e); }
+        self.away.covers() && fate == Fate::Dropped as u8
     }
 
     /// Does what the state machine asks. Those that touch layers run in the transaction that is open, if one is.
@@ -105,7 +114,7 @@ impl WindowFrame<'_> {
         let Some(l) = self.host.win.as_mut() else { return };
         let (period, size, scale) = (period(l), (l.config.width, l.config.height), l.window.scale_factor() as f32);
         let g = &mut l.native.moving;
-        if g.shown.swap(false, Ordering::AcqRel) { let e = g.away.step(Event::Shown); g.act(e); }
+        g.settle();
         if g.away.leg().is_some() && (!offered || g.made_for != (size, scale)) { let e = g.away.step(Event::GiveBack(Home::Window)); g.act(e); }
         let rt = self.host.app.rt_mut();
         let step = crate::frame::clock::split(frame_time.saturating_duration_since(last).as_secs_f64(), rt.animating || compositing);
@@ -179,6 +188,7 @@ fn period(l: &Win) -> f64 { l.native.pacing.as_ref().map_or(1.0 / 60.0, |p| p.hw
     let effects = g.away.step(Event::Presented(shown));
     g.act(effects);
     if let Some(tx) = &mut tx { tx.commit(); g.layers.apart(); }
+    g.layers.drop_drawn();
     shown
 }
 
@@ -214,7 +224,13 @@ impl Host {
         let rt = self.app.rt_mut();
         g.away.after_present(rt.scene.store_mut(), prop::OFFSET);
         rt.paint.leaving.id = g.away.leg().map(|leg| leg.id);
-        if g.busy() { l.request_redraw(); }
+        // The layer of one that is home goes when the screen says so ([`Self::settle_moving`]).
+        if g.away.leg().is_some() || g.whole { l.request_redraw(); }
+    }
+
+    /// Whenever the app wakes: see [`MovingGroup::settle`].
+    #[doc(hidden)] pub fn settle_moving(&mut self) {
+        if let Some(l) = self.win.as_mut().filter(|l| l.native.moving.away.covers()) && l.native.moving.settle() { l.request_redraw(); }
     }
 
     /// Input was made at `at`: puts the group where the screen had it then, for everything that looks

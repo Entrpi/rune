@@ -334,8 +334,8 @@ impl Away {
     }
 
     fn frame(&mut self, motion: Motion, due: f64, seen: f64, period: f64) -> Effects<Effect> {
-        // The window's picture may be a refresh late.
-        let until = Some(seen + 1.5 * period);
+        // The window's picture may be a refresh late, and a layer that goes on without it is a ghost.
+        let until = Some(seen + 0.5 * period);
         match self.state {
             State::Rest | State::Moves => {
                 let rested = self.state == State::Rest;
