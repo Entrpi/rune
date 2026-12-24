@@ -526,6 +526,7 @@ impl Renderer {
                             len,
                             wide_len,
                             logical_start: logical,
+                            spatial_id: c.spatial_id,
                         });
                         logical += len;
                     }

@@ -8,6 +8,8 @@ mod culled;
 #[cfg(not(any(feature = "uber-shaders", test)))]
 pub(crate) mod flat_shadows;
 mod frame;
+#[cfg(any(feature = "uber-shaders", test))]
+mod group;
 pub mod glyph_pack;
 pub mod ground;
 mod plain;
@@ -111,7 +113,7 @@ impl Renderer {
         }
         #[cfg(any(feature = "uber-shaders", test))]
         if target.is_none() && self.uploads.is_chunk_mode_active() {
-            self.draw_chunks_inner(pass, format, range, unscaled_viewport);
+            self.draw_chunks_inner(pass, format, range, unscaled_viewport, None);
             return;
         }
         let spatial_active = self.uploads.has_active_spatial_nodes();

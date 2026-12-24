@@ -375,6 +375,7 @@ pub(crate) struct ActiveChunk {
     pub(crate) len: u32,
     pub(crate) wide_len: u32,
     pub(crate) logical_start: u32,
+    pub(crate) spatial_id: u16,
 }
 
 /// Cumulative upload telemetry recorded by [`ChunkArena`].

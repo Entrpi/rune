@@ -146,3 +146,58 @@ fn input_finds_a_group_where_it_was_and_leaves_no_trace() {
         }
     } }
 }
+
+/// The window without the group, with the group's own picture laid over it where the group is, is the
+/// window as it always was. The way Core Animation puts them together, in the colours they are stored in.
+#[test]
+fn window_and_group_together_are_the_whole_picture() {
+    use crate::render::{DrawChunkRef, Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    let Some(gpu) = Gpu::test_headless() else { return };
+    for scene in ["rows", "card", "clipped", "beside"] { for scale in [1.0, 1.5, 2.0] { for at in [0.0, 24.0] {
+        let mut rt = new(scene, scale);
+        let (id, _, _) = first(&mut rt, [0.0, 40.0]);
+        rt.core_mut().paint.leaving.id = Some(id);
+        let path = rt.core().scene.store().path(id, prop::OFFSET, 0.0).unwrap();
+        rt.state.x.snap([0.0, at]);
+        for _ in 0..2 { rt.frame(1.0 / 120.0); }
+        let end = path.end();
+        let m = moving(rt.core(), Some((id, &path)), end).group.unwrap().1.unwrap_or_else(|why| panic!("{scene}: {why:?}"));
+        let size = ((SIZE.0 * scale) as u32, (SIZE.1 * scale) as u32);
+        let window = Offscreen::new(&gpu.device, size.0, size.1);
+        let (w, h) = ((m.crop[2] - m.crop[0]) as u32, (m.crop[3] - m.crop[1]) as u32);
+        let group = Offscreen::new(&gpu.device, w, h);
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.set_srgb_blend(true);
+        let core = rt.core_mut();
+        let instances = core.instances.clone();
+        let nodes = core.paint.spatial.nodes().to_vec();
+        let refs: Vec<_> = core.paint.spatial.draw_chunks().iter().map(|c| DrawChunkRef { chunk_id: c.chunk_id, revision: c.revision, spatial_id: c.spatial_id, instances: &instances[c.range.clone()] }).collect();
+        renderer.prepare_chunks(&gpu.device, &gpu.queue, &mut core.text.atlas, &nodes, &refs, size);
+        let mut shot = |left_out: Option<u16>, alone: bool| {
+            renderer.leave_out(left_out);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            if alone { assert!(renderer.draw_group(&gpu.device, &mut enc, &group.view, m.sid, m.crop), "{scene}"); } else { renderer.draw(&mut enc, &window.view, [0.05, 0.05, 0.05, 1.0]); }
+            let to = if alone { &group } else { &window };
+            to.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            to.read(&gpu.device)
+        };
+        let (whole, own, rest) = (shot(None, false), shot(None, true), shot(Some(m.sid), false));
+        let o = nodes[usize::from(m.sid)].offset.map(|v| v.round() as i32);
+        let (mut worst, mut there, mut gone) = (0u8, 0usize, 0usize);
+        for y in 0..size.1 as i32 { for x in 0..size.0 as i32 {
+            let i = (y as usize * size.0 as usize + x as usize) * 4;
+            let (gx, gy) = (x - o[0] - m.crop[0], y - o[1] - m.crop[1]);
+            let inside = gx >= 0 && gy >= 0 && gx < w as i32 && gy < h as i32 && x as f32 >= m.clip[0] && y as f32 >= m.clip[1] && (x as f32) < m.clip[2] && (y as f32) < m.clip[3];
+            for c in 0..3 {
+                let g = if inside { let j = (gy as usize * w as usize + gx as usize) * 4; (f32::from(own[j + c]), f32::from(own[j + 3]) / 255.0) } else { (0.0, 0.0) };
+                there += usize::from(g.1 > 0.0);
+                let laid = g.0 + f32::from(rest[i + c]) * (1.0 - g.1);
+                worst = worst.max((laid - f32::from(whole[i + c])).abs().round() as u8);
+                gone += usize::from(whole[i + c] != rest[i + c]);
+            }
+        } }
+        assert!(there > 300 && gone > 300, "{scene} at {scale}: there is a group, and the window lacks it: {there} {gone}");
+        assert!(worst <= 2, "{scene} at {scale}, group at {at}: a channel is off by {worst} of 255");
+    } } }
+}

@@ -207,6 +207,7 @@ impl Renderer {
             damage,
         } = warm;
         Renderer {
+            left_out: None,
             effect_warm,
             first_frame_submitted,
             #[cfg(feature = "media")]

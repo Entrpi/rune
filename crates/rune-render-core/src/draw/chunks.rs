@@ -29,6 +29,16 @@ use crate::{ActivePass, BatchBind, Blend, MAX_SPATIAL_NODES, Renderer, SpatialNo
 /// vertex evaluation (`> 8` ULPs of IEEE-754 `f32`, where `1 ULP <= 2^-23`).
 const F32_ROUND_REL: f64 = 1.0e-6;
 
+/// One scope's chunks, drawn instead of the frame: with its own binding for each page they use.
+pub(super) struct OneGroup {
+    pub(super) sid: u16,
+    pub(super) binds: Vec<(BatchBind, rune_gpu::BindGroup)>,
+}
+
+impl OneGroup {
+    fn bind(&self, kind: BatchBind) -> Option<&rune_gpu::BindGroup> { self.binds.iter().find(|(k, _)| *k == kind).map(|(_, b)| b) }
+}
+
 /// Effective window-space cull region for a single [`Renderer::draw_chunks_inner`] call.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum CullRect {
@@ -480,6 +490,7 @@ impl Renderer {
         format: rune_gpu::TextureFormat,
         range: Range<u32>,
         unscaled_viewport: bool,
+        only: Option<&OneGroup>,
     ) {
         let Some(arena) = self.uploads.chunks.as_deref() else {
             return;
@@ -496,6 +507,8 @@ impl Renderer {
             pass.bound(),
             unscaled_viewport,
         );
+        // The frame's cull region and offsets say nothing about a group drawn where it rests.
+        let cull_rect = if only.is_some() { CullRect::Disabled } else { cull_rect };
         if matches!(cull_rect, CullRect::Empty) {
             return;
         }
@@ -566,6 +579,9 @@ impl Renderer {
             if ac.logical_start >= range.end {
                 break;
             }
+            if match only { Some(group) => ac.spatial_id != group.sid, None => self.left_out == Some(ac.spatial_id) } {
+                continue;
+            }
             let Some(slot) = arena.slots.get(&ac.chunk_id) else {
                 continue;
             };
@@ -605,6 +621,7 @@ impl Renderer {
                     continue;
                 }
                 let bind = match *bind_kind {
+                    kind if let Some(group) = only => match group.bind(kind) { Some(bind) => bind, None => continue },
                     BatchBind::Image(page) => self
                         .images
                         .get(page)
