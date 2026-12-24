@@ -5,7 +5,8 @@
 use rune_motion::{NodeId, Vec2, prop};
 use rune_present::away::Home;
 use rune_runtime::runtime::paint::spatial::{OffsetScopes, rigid::TEST_OFFSET_SCOPES};
-use rune_runtime_paint::runtime::paint::leaving::{Picture, moving};
+use rune_runtime::runtime::paint::leaving::Picture;
+use rune_runtime_paint::runtime::paint::leaving::moving;
 
 use crate::{Color, Cx, El, Env, FontSmoothing, Live, Runtime, Spring, TextStyle, Tx, col, el, text};
 
