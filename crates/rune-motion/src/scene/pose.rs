@@ -1,0 +1,64 @@
+//! The motion of a whole node as a [`Path`], and back.
+
+use super::Scene;
+use crate::path::{NoPath, Path};
+use crate::props::{NodeId, Prop, prop};
+use crate::value::Vec2;
+
+/// What moves a node as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mover {
+    /// Its own offset.
+    Offset,
+    /// Its way in or out.
+    Presence,
+}
+
+impl Scene {
+    fn presence_axes(&self, id: NodeId) -> Result<Path, NoPath> {
+        let i = self.slot(id).ok_or(NoPath::Still)?;
+        let [there] = self.store.spring_lanes(id, prop::PRESENCE.id)?;
+        // Its opacity goes along unless it has a motion of its own.
+        let [shows] = if self.presence_opacity_track(i).is_some() { self.store.spring_lanes(id, prop::PRESENCE_OPACITY.id)? } else { [there] };
+        // Where it rests, for it may not have been shown yet.
+        let frame = self.nodes[i].frame;
+        let eps = prop::PRESENCE.class.eps(self.store.pixel_scale());
+        Path::presence([there, shows], eps, self.presence_pair(i), Vec2::new(frame.w, frame.h), self.store.reduced_motion())
+    }
+
+    /// The motion `by` gives `id`, on a clock that reads `ahead` more than the scene's.
+    pub fn path(&self, id: NodeId, by: Mover, ahead: f64) -> Result<Path, NoPath> {
+        match by {
+            Mover::Offset => self.store.path(id, prop::OFFSET, ahead),
+            Mover::Presence => self.presence_axes(id)?.runs(ahead),
+        }
+    }
+
+    /// Where a spring has brought `id`, now that it stands still: `None` when it moves or was put there.
+    pub fn arrived(&self, id: NodeId, by: Mover) -> Option<Path> {
+        match by {
+            Mover::Offset => self.store.arrived(id, prop::OFFSET),
+            Mover::Presence => self.presence_axes(id).ok()?.still(),
+        }
+    }
+
+    /// Has `id` go along `path`, as read by a clock `ahead` of the scene's: from now on the scene has it
+    /// where the path does. Says whether it did, which it doesn't once it was put somewhere or sent
+    /// elsewhere.
+    pub fn follow(&mut self, id: NodeId, by: Mover, path: &Path, ahead: f64) -> bool {
+        match by {
+            Mover::Offset => self.store.follow(id, prop::OFFSET, path, ahead),
+            Mover::Presence => {
+                let path = path.later(-ahead);
+                let [there, shows] = *path.lanes();
+                let of = |p: Prop<f32>| p.id;
+                let both = self.slot(id).is_some_and(|i| self.presence_opacity_track(i).is_some());
+                self.store.set_spring_lanes(id, of(prop::PRESENCE), &[there]) && (!both || self.store.set_spring_lanes(id, of(prop::PRESENCE_OPACITY), &[shows]))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "pose_tests.rs"]
+mod tests;

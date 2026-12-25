@@ -7,6 +7,7 @@
 use crate::curve::Curve;
 use crate::layer::{Eps, Kind, Layer};
 use crate::props::{NodeId, Prop};
+use crate::scene::phase::{FX_ID, Fx, lerp_fx_split};
 use crate::spring::Spring;
 use crate::store::AnimationStore;
 use crate::value::Vec2;
@@ -23,6 +24,8 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
+    pub const STILL: Lane = Lane { target: 0.0, layer: Layer::REST, spring: None };
+
     fn sample(&self, at: f64) -> (f32, f32) {
         let (o, v) = self.layer.sample(at);
         (self.target + o, v)
@@ -37,6 +40,32 @@ pub enum NoPath {
     /// It moves, but not on one spring for each axis at the store's own speed: a tween, a fling, a
     /// delay, motions added up, or a clock of its own.
     NotASpring,
+    /// It is on its way in or out by more than its place, size and opacity: a blur, a reveal, a drawing.
+    Looks,
+}
+
+/// How something is shown, against how it rests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    /// How far it is moved, in points.
+    pub offset: Vec2,
+    pub opacity: f32,
+    /// How large it is, about its anchor.
+    pub scale: f32,
+}
+
+impl Pose {
+    pub const REST: Pose = Pose { offset: Vec2::ZERO, opacity: 1.0, scale: 1.0 };
+}
+
+/// What a path's two axes say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    /// How far something is moved, across and down.
+    Offset,
+    /// How much of something is there: the first for its place and size, the second for its opacity.
+    /// It looks like the first at 0 and like the second at 1, and is as large as this, in points.
+    Presence(Fx, Fx, Vec2),
 }
 
 /// Where a two-axis property is at any time. Before its start it holds its first place, and after
@@ -45,9 +74,53 @@ pub enum NoPath {
 pub struct Path {
     lanes: [Lane; 2],
     eps: Eps,
+    look: Look,
 }
 
 impl Path {
+    /// The way in or out of something `size` points large that looks like `at0` when it is absent and
+    /// like `at1` when it is there. `lanes` say how much of it is there, for its place and size and for
+    /// its opacity. With `reduced` motion it only fades.
+    pub(crate) fn presence(lanes: [Lane; 2], eps: Eps, (at0, at1): (Fx, Fx), size: Vec2, reduced: bool) -> Result<Self, NoPath> {
+        let only_fades = |fx: Fx| { let mut out = FX_ID; out[0] = fx[0]; out };
+        let (at0, at1) = if reduced { (only_fades(at0), only_fades(at1)) } else { (at0, at1) };
+        // Blur, reveal and drawing.
+        if [at0, at1].iter().any(|fx| (6..9).any(|k| fx[k] != FX_ID[k])) { return Err(NoPath::Looks); }
+        Ok(Self { lanes, eps, look: Look::Presence(at0, at1, size) })
+    }
+
+    pub(crate) fn lanes(&self) -> &[Lane; 2] { &self.lanes }
+
+    /// How it looks when its axes have come to `at`.
+    fn looks(&self, at: Vec2) -> Pose {
+        match &self.look {
+            Look::Offset => Pose { offset: at, ..Pose::REST },
+            Look::Presence(at0, at1, size) => {
+                let fx = lerp_fx_split(at0, at1, at.x, at.y);
+                Pose { offset: Vec2::new(fx[2] + fx[4] * size.x, fx[3] + fx[5] * size.y), opacity: fx[0].clamp(0.0, 1.0), scale: fx[1].max(0.0) }
+            }
+        }
+    }
+
+    /// How it is shown at `at`.
+    pub fn pose(&self, at: f64) -> Pose { self.looks(self.at(at)) }
+
+    /// How it is shown when it has come to rest.
+    pub fn rest(&self) -> Pose { self.looks(self.target()) }
+
+    /// How fast it goes at `at`, in points a second, where it goes fastest.
+    pub fn speed(&self, at: f64) -> f32 {
+        let v = self.velocity(at);
+        match &self.look {
+            Look::Offset => v.x.hypot(v.y),
+            Look::Presence(at0, at1, size) => {
+                let (dx, dy) = (at1[2] - at0[2] + (at1[4] - at0[4]) * size.x, at1[3] - at0[3] + (at1[5] - at0[5]) * size.y);
+                // An edge goes with the size, at most by all of it.
+                (dx.hypot(dy) + (at1[1] - at0[1]).abs() * size.x.max(size.y)) * v.x.abs()
+            }
+        }
+    }
+
     fn both(&self, at: f64) -> ([f32; 2], [f32; 2]) {
         let [(x, vx), (y, vy)] = self.lanes.each_ref().map(|l| l.sample(at));
         ([x, y], [vx, vy])
@@ -78,20 +151,22 @@ impl Path {
     /// When it has come to rest.
     pub fn end(&self) -> f64 { self.moving().map(|l| l.end).fold(f64::NEG_INFINITY, f64::max) }
 
-    /// The box it stays in from `from` on, as its least and greatest corner.
-    pub fn extent(&self, from: f64) -> (Vec2, Vec2) {
-        let (from, first) = (from.max(self.start()), self.at(from));
-        let (mut lo, mut hi) = (first, first);
-        let mut see = |v: Vec2| {
-            (lo.x, lo.y) = (lo.x.min(v.x), lo.y.min(v.y));
-            (hi.x, hi.y) = (hi.x.max(v.x), hi.y.max(v.y));
-        };
-        see(self.target());
-        // A spring swings at most a few times on its way, so close enough steps miss little of a peak.
+    /// Poses it takes from `from` on, close enough together that none goes much further: a spring swings
+    /// at most a few times on its way.
+    pub fn poses(&self, from: f64) -> impl Iterator<Item = Pose> + '_ {
         const STEPS: u32 = 96;
-        let step = (self.end() - from) / f64::from(STEPS);
-        if step.is_finite() && step > 0.0 { for k in 0..STEPS { see(self.at(from + f64::from(k) * step)); } }
-        (lo, hi)
+        let begin = from.max(self.start());
+        let step = (self.end() - begin) / f64::from(STEPS);
+        let steps = if step.is_finite() && step > 0.0 { STEPS } else { 0 };
+        [self.pose(from), self.rest()].into_iter().chain((0..steps).map(move |k| self.pose(begin + f64::from(k) * step)))
+    }
+
+    /// The box its offset stays in from `from` on, as its least and greatest corner.
+    pub fn extent(&self, from: f64) -> (Vec2, Vec2) {
+        let first = self.pose(from).offset;
+        self.poses(from).map(|p| p.offset).fold((first, first), |(lo, hi), v| {
+            (Vec2::new(lo.x.min(v.x), lo.y.min(v.y)), Vec2::new(hi.x.max(v.x), hi.y.max(v.y)))
+        })
     }
 
     /// The same motion `by` seconds later.
@@ -102,10 +177,11 @@ impl Path {
     }
 
     /// The same spring, started when and as fast as this one is, from `first` to `last`: for a picture
-    /// whose resting places are whole pixels.
+    /// whose resting places are whole pixels. What comes in or goes out rests on them anyway.
     #[must_use]
     pub fn between(&self, first: Vec2, last: Vec2) -> Self {
         let mut out = *self;
+        if self.look != Look::Offset { return out; }
         for (lane, (first, last)) in out.lanes.iter_mut().zip([(first.x, last.x), (first.y, last.y)]) {
             let (t0, v) = (lane.layer.t0, lane.layer.sample(lane.layer.t0).1);
             lane.target = last;
@@ -119,7 +195,7 @@ impl Path {
 
     /// Whether `other` is this motion, at this time or another.
     pub fn same_motion(&self, other: &Self) -> bool {
-        self.lanes.iter().zip(&other.lanes).all(|(a, b)| {
+        self.look == other.look && self.lanes.iter().zip(&other.lanes).all(|(a, b)| {
             a.target.to_bits() == b.target.to_bits() && a.layer.kind == b.layer.kind && a.layer.c.map(f32::to_bits) == b.layer.c.map(f32::to_bits)
         })
     }
@@ -151,27 +227,35 @@ impl Path {
 }
 
 impl AnimationStore {
-    /// The motion `prop` has on `node`, on a clock that reads `ahead` more than the store's.
-    pub fn path(&self, node: NodeId, prop: Prop<Vec2>, ahead: f64) -> Result<Path, NoPath> {
-        let lanes = self.spring_lanes(node, prop)?;
-        if lanes.iter().all(|l| l.layer.kind == Kind::Rest) { return Err(NoPath::Still); }
-        Ok(Path { lanes, eps: prop.class.eps(self.pixel_scale()) }.later(ahead))
+    fn axes(&self, node: NodeId, prop: Prop<Vec2>) -> Result<Path, NoPath> {
+        Ok(Path { lanes: self.spring_lanes(node, prop.id)?, eps: prop.class.eps(self.pixel_scale()), look: Look::Offset })
     }
+
+    /// The motion `prop` has on `node`, on a clock that reads `ahead` more than the store's.
+    pub fn path(&self, node: NodeId, prop: Prop<Vec2>, ahead: f64) -> Result<Path, NoPath> { self.axes(node, prop)?.runs(ahead) }
 
     /// Where a spring has brought `prop` on `node`, now that it stands still: `None` when it moves or
     /// was put there.
-    pub fn arrived(&self, node: NodeId, prop: Prop<Vec2>) -> Option<Path> {
-        let lanes = self.spring_lanes(node, prop).ok()?;
-        let still = lanes.iter().all(|l| l.layer.kind == Kind::Rest) && lanes.iter().any(|l| l.spring.is_some());
-        still.then(|| Path { lanes, eps: prop.class.eps(self.pixel_scale()) })
-    }
+    pub fn arrived(&self, node: NodeId, prop: Prop<Vec2>) -> Option<Path> { self.axes(node, prop).ok()?.still() }
 
     /// Has `prop` on `node` go along `path`, as read by a clock `ahead` of the store's: from now on
     /// the store has it where the path does. Says whether it did, which it doesn't once the track is
     /// gone or was put somewhere or sent to another target.
     pub fn follow(&mut self, node: NodeId, prop: Prop<Vec2>, path: &Path, ahead: f64) -> bool {
-        let lanes = path.later(-ahead).lanes;
-        self.set_spring_lanes(node, prop, &lanes.map(|l| (l.target, l.layer)))
+        self.set_spring_lanes(node, prop.id, &path.later(-ahead).lanes)
+    }
+}
+
+impl Path {
+    /// This motion on a clock that reads `ahead` more, if it is one.
+    pub(crate) fn runs(self, ahead: f64) -> Result<Self, NoPath> {
+        if self.lanes.iter().all(|l| l.layer.kind == Kind::Rest) { return Err(NoPath::Still); }
+        Ok(self.later(ahead))
+    }
+
+    /// This, if a spring has brought it to rest.
+    pub(crate) fn still(self) -> Option<Self> {
+        (self.lanes.iter().all(|l| l.layer.kind == Kind::Rest) && self.lanes.iter().any(|l| l.spring.is_some())).then_some(self)
     }
 }
 

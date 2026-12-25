@@ -13,8 +13,8 @@ use super::*;
 
 /// Effect lanes: opacity, scale, offset x/y, size-fraction offset x/y, blur, hidden reveal,
 /// drawn shape, and opacity fade window `(start, end)`.
-pub(super) type Fx = [f32; 11];
-pub(super) const FX_ID: Fx = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0];
+pub(crate) type Fx = [f32; 11];
+pub(crate) const FX_ID: Fx = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0];
 
 pub(super) fn fx_of(e: &Effect) -> Fx {
     let hidden = if e.reveal.is_some() { 1.0 } else { 0.0 };
@@ -34,7 +34,7 @@ const fn is_effects_lane(k: usize) -> bool {
 /// Exact at both ends: `a` at 0, `b` at 1. Spatial lanes (`scale`, `offset`, `offset_fraction`,
 /// `reveal`, `draw`) interpolate by `p_spatial`; effects lanes (`opacity`, `blur`) interpolate by
 /// `p_fx`, with lane 0 applying `a`'s opacity window when set.
-pub(super) fn lerp_fx_split(a: &Fx, b: &Fx, p_spatial: f32, p_fx: f32) -> Fx {
+pub(crate) fn lerp_fx_split(a: &Fx, b: &Fx, p_spatial: f32, p_fx: f32) -> Fx {
     let mut out: Fx = core::array::from_fn(|k| {
         let p = if is_effects_lane(k) { p_fx } else { p_spatial };
         a[k] * (1.0 - p) + b[k] * p

@@ -17,7 +17,8 @@ mod external;
 mod frame;
 mod intern;
 mod layout;
-mod phase;
+pub(crate) mod phase;
+mod pose;
 mod presence;
 mod props;
 mod resting;
@@ -30,6 +31,7 @@ mod tree;
 pub use external::{ExternalSlot, SCENE_NONE};
 use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
+pub use pose::Mover;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
 #[doc(hidden)]
 pub use resting::{AncestorPose, RigidChildPose};
