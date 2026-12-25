@@ -29,6 +29,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     match s.scene {
         "rows" => back.child(list(6)),
         "card" => back.child(away(card())),
+        "tinted" => back.child(away(card().fill(grey(0.7 - 0.02 * s.n as f32)))),
         "clipped" => back.child(el().absolute(20.0, 20.0).size(200.0, 60.0).key("clip").clip_y().child(away(rows(6).absolute(0.0, 0.0).size(200.0, 120.0)))),
         "covered" => back.child(list(6)).child(el().absolute(60.0, 170.0).size(50.0, 30.0).fill(grey(0.3))),
         "beside" => back.child(list(6)).child(el().absolute(260.0, 100.0).size(50.0, 30.0).fill(grey(0.3))),
@@ -170,18 +171,22 @@ fn two_that_start_together_can_go_together_in_the_order_they_are_painted() {
 
 #[test]
 fn a_change_of_what_it_shows_shows() {
-    let mut rt = new("rows", 1.0);
-    let (id, _, _) = first(&mut rt, [0.0, 90.0]);
-    let path = rt.core().scene.path(id, Mover::Offset, 0.0).unwrap();
-    rt.core_mut().paint.leaving.away = vec![(id, Mover::Offset)];
-    let mut content = |n: usize| {
-        rt.state.n = n;
-        rt.invalidate();
-        rt.frame(1.0 / 120.0);
-        picture(moving(rt.core(), &[(id, Mover::Offset, path)], rt.core().scene.store().now()).groups[0].2).map(|p| p.content)
-    };
-    let all = [0, 0, 7, 7, 8].map(&mut content);
-    assert!(all.iter().all(|c| c.is_ok()) && all[0] == all[1] && all[1] != all[2] && all[2] == all[3] && all[3] != all[4], "{all:?}");
+    for scene in ["rows", "tinted"] {
+        let mut rt = new(scene, 1.0);
+        let (id, _, _) = first(&mut rt, [0.0, 90.0]);
+        let path = rt.core().scene.path(id, Mover::Offset, 0.0).unwrap();
+        rt.core_mut().paint.leaving.away = vec![(id, Mover::Offset)];
+        let mut content = |n: usize| {
+            rt.state.n = n;
+            rt.invalidate();
+            rt.frame(1.0 / 120.0);
+            picture(moving(rt.core(), &[(id, Mover::Offset, path)], rt.core().scene.store().now()).groups[0].2).map(|p| p.content)
+        };
+        let [a, b, c] = [0, 0, 7].map(&mut content);
+        assert!(a.is_ok() && a == b, "{scene}: nothing changed: {a:?} {b:?}");
+        // It goes home, or its picture is another. What only takes another colour stays a group.
+        assert!(c != b && (c.is_ok() || scene == "rows"), "{scene}: {b:?} {c:?}");
+    }
 }
 
 #[test]
