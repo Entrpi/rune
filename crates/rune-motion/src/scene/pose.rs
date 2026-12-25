@@ -39,11 +39,15 @@ impl Scene {
         }
     }
 
-    /// How `by` has `id` shown now, if it is there.
+    /// How `by` has `id` shown now: `None` if it isn't there, or on its way as no [`Pose`] can say.
     pub fn pose(&self, id: NodeId, by: Mover) -> Option<Pose> {
         let moved = match by {
             Mover::Offset => self.store.get(id, prop::OFFSET).map(|offset| Pose { offset, ..Pose::REST }),
-            Mover::Presence => self.presence_axes(id).ok().map(|p| p.pose(self.store.now())),
+            Mover::Presence => match self.presence_axes(id) {
+                Ok(p) => Some(p.pose(self.store.now())),
+                Err(NoPath::Still) => None,
+                Err(NoPath::NotASpring | NoPath::Looks) => return None,
+            },
         };
         // What stands where it belongs may have no motion to its name any more.
         moved.or_else(|| self.contains(id).then_some(Pose::REST))

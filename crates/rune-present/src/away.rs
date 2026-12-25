@@ -490,12 +490,12 @@ impl Away {
                         Does::Rests(rests) => {
                             // What goes out is over once nobody can see it. One that doesn't fade itself is gone for
                             // the app with whatever fades it.
-                            let faint = |pose: Pose| pose.opacity < UNSEEN;
-                            let unseen = !path.arrives() && rests.is_none() && (faint(path.pose(seen)) || (g.app == App::Same && !faint(path.rest())));
+                            let (faint, gone) = (|pose: Pose| pose.opacity < UNSEEN, !path.arrives() && rests.is_none());
+                            let unseen = gone && (faint(path.pose(seen)) || (g.app == App::Same && !faint(path.rest())));
                             let ended = unseen || path.end() <= seen;
                             there &= ended;
-                            // Put somewhere, or taken away with no way out.
-                            put |= if g.leg.by == Mover::Presence { path.arrives() != rests.is_some() } else { !(ended && rests.is_some_and(|p| p.close(&path.rest()))) };
+                            // Put somewhere, or taken away with no way out, or with no time left for it.
+                            put |= if g.leg.by == Mover::Presence { path.arrives() != rests.is_some() || (gone && !ended && g.app == App::Same) } else { !(ended && rests.is_some_and(|p| p.close(&path.rest()))) };
                             None
                         }
                     };

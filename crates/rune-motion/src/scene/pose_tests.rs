@@ -118,10 +118,10 @@ fn a_scene_that_does_not_follow_keeps_its_own_way() {
 
 #[test]
 fn what_is_sent_back_and_forth_with_hardly_anything_of_it_to_be_seen_stays_on_its_way() {
-    for way in [Transition::offset(0.0, 180.0), Transition::scale(0.96), Transition::move_edge(Edge::Bottom)] { for first in [0.25, 0.45, 0.6] {
+    for way in [Transition::offset(0.0, 180.0), Transition::scale(0.96), Transition::move_edge(Edge::Bottom)] { for first in [0.0, 0.25, 0.45, 0.6] {
         let s = scene(way);
         let entrance = s.path(N, Mover::Presence, 0.0).unwrap();
-        // It goes out, and when little or next to nothing of it is left, in, out and in again.
+        // It goes out, and at once, or when little or next to nothing of it is left, in, out and in again.
         let mut path = entrance.goes(false, entrance.end() + 1.0);
         let mut at = path.start() + first;
         for (k, there) in [true, false, true, false, true].into_iter().enumerate() {

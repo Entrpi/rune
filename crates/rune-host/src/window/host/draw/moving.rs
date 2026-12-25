@@ -67,6 +67,8 @@ const PLAIN: i32 = 4;
 /// How long after the step the layers of a frame are handed over, or so: a movement is that much further
 /// on when it is first seen if it takes longer.
 const WORK: f64 = 0.003;
+/// For so long the screen's refreshes are where they were, in seconds.
+const REFRESHES_KNOWN: f64 = 1.0;
 /// Input is never older than this when it is handled: a window blocked for longer is as good as gone.
 const OLDEST_INPUT: f64 = 60.0;
 
@@ -98,11 +100,12 @@ impl MovingGroup {
         if period > 0.0 { one + ((at - one) / period).floor() * period } else { at }
     }
 
-    /// Before `frame` is presented: has the screen say when it shows it, if a patch waits for that. One
-    /// that comes with a hand-over waits for that frame or a later one, whatever became of those before.
+    /// Before `frame` is presented: has the screen say when it shows it, if a patch waits for that, or
+    /// whether it does, if it is the last one for a while. One that comes with a hand-over waits for that
+    /// frame or a later one, whatever became of those before.
     #[doc(hidden)] pub fn watch(&mut self, frame: &rune_gpu::SurfaceTexture) {
         if self.away.hands_over() { self.fate = Arc::default(); }
-        if self.away.patched() || self.away.patches() { when_shown(frame, self.fate.clone()); }
+        if self.away.patched() || self.away.patches() || self.away.hands_over() { when_shown(frame, self.fate.clone()); }
     }
 
     /// Takes the patch away, once the screen has the window's own picture. Returns whether that takes
@@ -111,7 +114,7 @@ impl MovingGroup {
         let fate = self.fate.swap(Fate::Open as u8, Ordering::AcqRel);
         if fate != Fate::Open as u8 { self.note(format_args!("the window's picture {}", if fate == Fate::Shown as u8 { "is there" } else { "got lost" })); }
         if fate == Fate::Shown as u8 { let e = self.away.step(Event::Shown); self.act(e); }
-        let again = self.away.patched() && fate == Fate::Dropped as u8;
+        let again = (self.away.patched() || self.away.is_away()) && fate == Fate::Dropped as u8;
         self.whole |= again;
         again
     }
@@ -144,10 +147,10 @@ impl MovingGroup {
         }
     }
 
-    /// Tells the painter which are away.
+    /// Tells the painter which are away: with the frame that brings them home none is.
     fn tell(&self, rt: &mut crate::runtime::RuntimeCore) {
         rt.paint.leaving.away.clear();
-        rt.paint.leaving.away.extend(self.away.legs().map(|leg| (leg.id, leg.by)));
+        if self.away.leaves_out() { rt.paint.leaving.away.extend(self.away.legs().map(|leg| (leg.id, leg.by))); }
     }
 
     /// The window shows nothing any more, or has lost what drew it.
@@ -193,7 +196,8 @@ impl WindowFrame<'_> {
         let rt = self.host.app.rt_mut();
         let step = crate::frame::clock::split(frame_time.saturating_duration_since(last).as_secs_f64(), rt.animating || compositing);
         let due = media(frame_time) + period;
-        g.refresh = (due, period);
+        // An app that wakes by itself says nothing about when the screen refreshes.
+        if self.state.target.is_some() || due - g.refresh.0 > REFRESHES_KNOWN { g.refresh = (due, period); }
         let ahead = due - (rt.scene.store().now() + step.total());
         g.away.before_step(&mut rt.scene, ahead, due - step.dt);
         g.away.forget(due - OLDEST_INPUT);
@@ -264,10 +268,10 @@ impl WindowFrame<'_> {
         g.act(effects);
         // Painted as if they were there, for layers to show them on their way. The window does so itself
         // with this frame, so it is painted once more, as it is.
-        if !g.away.may_leave_out() && rt.paint.leaving.finished.iter().any(|id| !rt.scene.pose(*id, Mover::Presence).unwrap_or(Pose::REST).close(&Pose::REST)) {
-            let rune_runtime::runtime::paint::state::Leaving { away, unfit, finished, .. } = &mut rt.paint.leaving;
-            away.clear();
-            unfit.append(finished);
+        if !g.away.may_leave_out() && rt.paint.leaving.finished.iter().any(|id| rt.scene.pose(*id, Mover::Presence).is_none_or(|p| !p.close(&Pose::REST))) {
+            let leaving = &mut rt.paint.leaving;
+            leaving.away.clear();
+            if away.is_empty() { leaving.unfit.append(&mut leaving.finished); }
             rune_runtime::runtime::hooks::paint::build(rt);
         }
         if g.away.changes() { g.note(format_args!("changes hands or turns, due {:.3} seen {:.3}", due * 1e3, seen * 1e3)); }
@@ -283,7 +287,7 @@ fn period(l: &Win) -> f64 { l.native.pacing.as_ref().map_or(1.0 / 60.0, |p| p.hw
 #[doc(hidden)] pub fn present_moving(g: &mut MovingGroup, present: impl FnOnce(Option<&mut dyn FnMut() -> Option<f64>>) -> bool) {
     // The next one has them on their way, as ever.
     if std::mem::take(&mut g.spoiled) { g.whole = true; g.note(format_args!("a frame that nobody may see")); return; }
-    if !g.away.changes() { let shown = present(None); g.away.pictured(shown); return; }
+    if !g.away.changes() { let shown = present(None); g.away.pictured(shown); g.whole |= !shown && g.away.is_away(); return; }
     let shown = if g.away.patches() || g.away.hands_over() {
         // The layers mustn't be seen later than the frame, and it not before the patch that covers them.
         present(Some(&mut || {
@@ -346,7 +350,9 @@ impl Host {
             // Without one the groups are gone for a refresh, or there twice.
             if !g.layers.make_patch(gpu, renderer, (l.config.width, l.config.height), f64::from(scale)) { g.note(format_args!("no patch")); }
         }
-        renderer.core.leave_out(g.pictures.iter().filter(|_| g.away.leaves_out()).filter_map(|(_, shows)| if let Shows::Picture(p) = shows { Some(p.sid) } else { None }));
+        // By the scopes they have now: the window may have been painted again since they were asked about.
+        let scopes = &self.app.rt().paint.spatial.rigid.scopes;
+        renderer.core.leave_out(g.pictures.iter().filter(|_| g.away.leaves_out()).filter_map(|(id, _)| scopes.iter().find(|rs| rs.by_offset && rs.node_id == *id).map(|rs| rs.sid)));
         g.whole = false;
     }
 
@@ -362,7 +368,7 @@ impl Host {
 
     /// Whenever the app wakes: see [`MovingGroup::settle`].
     #[doc(hidden)] pub fn settle_moving(&mut self) {
-        if let Some(l) = self.win.as_mut().filter(|l| l.native.moving.away.patched()) && l.native.moving.settle() { l.request_redraw(); }
+        if let Some(l) = self.win.as_mut().filter(|l| l.native.moving.away.patched() || l.native.moving.away.is_away()) && l.native.moving.settle() { l.request_redraw(); }
     }
 
     /// Input was made at `at`: puts the groups where the screen had them then, for everything that looks

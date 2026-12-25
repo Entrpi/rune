@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use rune_motion::{Mover, NodeId, Path, Pose, SpringPair, Transition, Vec2, prop};
+use rune_motion::{Curve, Easing, Edge, Mover, NodeId, Path, Pose, SpringPair, Transition, Vec2, prop};
 use rune_present::away::Home;
 use rune_runtime::runtime::paint::spatial::{OffsetScopes, rigid::TEST_OFFSET_SCOPES};
 use rune_runtime::runtime::paint::leaving::{Picture, Shows};
@@ -52,6 +52,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 "shaded" => back.child(card().size(180.0, 90.0).radius(0.0).gradient(grey(0.2), grey(0.9)).key("group").transition(ease(Transition::opacity()))),
                 "cut" => back.child(el().absolute(60.0, 60.0).size(100.0, 200.0).key("clip").clip_y().child(card().absolute(-10.0, -10.0).size(180.0, 90.0).radius(0.0).key("group").transition(ease(Transition::opacity())))),
                 "edged" => back.child(card().size(180.0, 90.0).radius(0.0).border(2.0, grey(0.9)).key("group").transition(ease(Transition::opacity()))),
+                // Ways in and out the system can't play.
+                "timed" => back.child(panel.key("group").transition(Transition::opacity()).transition_motion(Curve::tween(0.2, Easing::Linear), Curve::tween(0.2, Easing::Linear))),
+                "blurs" => back.child(panel.key("group").transition(ease(Transition::blur_replace()))),
+                "reveals" => back.child(panel.key("group").transition(ease(Transition::reveal(Edge::Top)))),
                 "fades" => back.child(panel.key("group").transition(ease(Transition::opacity()))),
                 "dialog" => back.child(panel.key("group").transition(ease(Transition::scale(0.96)))),
                 // It rests elsewhere than its layout says, as something that was dragged.
@@ -474,7 +478,7 @@ fn one_that_could_not_go_is_not_tried_again_before_it_comes_anew() {
         for _ in 0..240 { rt.frame(1.0 / 120.0); }
         taken.len()
     }).collect();
-    assert_eq!(tries, [1, 0, 1, 0, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(tries, [1, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 #[test]
@@ -496,4 +500,21 @@ fn a_group_nobody_takes_is_painted_on_its_way_as_ever() {
         };
         assert_eq!(run(true), run(false), "{way}");
     }
+}
+
+/// What the system can't play is painted on its way from its first frame, whether it was offered or not.
+#[test]
+fn what_the_system_cannot_play_is_never_painted_as_if_it_were_there() {
+    for way in ["timed", "blurs", "reveals"] { for goes_out in [false, true] {
+        let run = |offered: bool| {
+            let mut rt = new(way, 1.0);
+            if goes_out { rt.update(|s, _| s.open = true); for _ in 0..240 { rt.frame(1.0 / 120.0); } }
+            rt.core_mut().paint.leaving.offered = offered;
+            rt.update(move |s, _| s.open = !goes_out);
+            rt.frame(1.0 / 120.0);
+            assert!(rt.core().paint.leaving.taken.is_empty(), "{way}, out {goes_out}: it isn't tried");
+            rt.core().instances.iter().map(|q| (q.rect.map(f32::to_bits), q.fill.map(f32::to_bits))).collect::<Vec<_>>()
+        };
+        assert_eq!(run(true), run(false), "{way}, out {goes_out}");
+    } }
 }

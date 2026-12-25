@@ -72,7 +72,8 @@ pub fn choose(rt: &mut RuntimeCore) {
     if all.is_empty() {
         if !offered { return; }
         let (movers, others) = movers(rt, &[]);
-        if others || !movers.iter().all(|&(id, by)| starts(rt, id, by) && !rt.paint.leaving.cannot(id)) { return; }
+        // Nor what the system can't play: a curve, a delay, a blur.
+        if others || !movers.iter().all(|&(id, by)| starts(rt, id, by) && !rt.paint.leaving.cannot(id) && rt.scene.path(id, by, 0.0).is_ok()) { return; }
         all = movers;
     }
     let taken: Vec<Taken> = all.iter().map(|&(id, by)| Taken { id, by, veil: by == Mover::Presence && veils(rt, id, &all) }).collect();

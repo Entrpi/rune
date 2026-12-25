@@ -37,8 +37,8 @@ use super::*;
     /// Those that couldn't be drawn by themselves when it came to it, and how often. Each time costs a
     /// frame, so after [`Self::TRIES`] they aren't tried any more.
     #[doc(hidden)] pub refused: Vec<(rune_motion::NodeId, u8)>,
-    /// Those that were to go and then couldn't. While they are there they aren't tried again, for a frame
-    /// painted for them has to be painted twice.
+    /// Those that were painted to go and then stayed. While they are there they aren't tried again, for
+    /// such a frame has to be painted twice.
     #[doc(hidden)] pub unfit: Vec<rune_motion::NodeId>,
     /// Those that are away, and what moves each.
     #[doc(hidden)] pub away: Vec<(rune_motion::NodeId, rune_motion::Mover)>,
@@ -64,7 +64,6 @@ impl Leaving {
 
     /// `id` couldn't be drawn by itself.
     #[doc(hidden)] pub fn refuse(&mut self, id: rune_motion::NodeId) {
-        self.unfit.push(id);
         if let Some((_, times)) = self.refused.iter_mut().find(|(other, _)| *other == id) { *times = times.saturating_add(1); return; }
         if self.refused.len() == Self::REMEMBERED { self.refused.remove(0); }
         self.refused.push((id, 1));
