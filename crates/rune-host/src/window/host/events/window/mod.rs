@@ -58,6 +58,19 @@ fn points_at(event: &WindowEvent) -> bool {
     )
 }
 
+/// Events that end something: a press, a drag, a gesture. Whatever is under the point, that has to hear.
+#[cfg(target_os = "macos")]
+fn lets_go(event: &WindowEvent) -> bool {
+    use winit::event::{ElementState, TouchPhase};
+    let over = |phase: &TouchPhase| matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled);
+    match event {
+        WindowEvent::MouseInput { state, .. } => *state == ElementState::Released,
+        WindowEvent::MouseWheel { phase, .. } | WindowEvent::PinchGesture { phase, .. } | WindowEvent::RotationGesture { phase, .. } => over(phase),
+        WindowEvent::Touch(touch) => over(&touch.phase),
+        _ => false,
+    }
+}
+
 impl Host {
     #[doc(hidden)] pub fn handle_window_event(
         &mut self,
@@ -69,7 +82,11 @@ impl Host {
         if points_at(&event) && self.win.as_ref().is_some_and(|w| w.window.id() == id) {
             // The system may have moved a group on since the last frame, or back then while the app was
             // busy. The event is about where it was when the event was made.
-            let Some(was) = self.put_group(crate::input::time::current()) else { return };
+            let was = match self.put_group(crate::input::time::current()) {
+                Some(was) => was,
+                None if lets_go(&event) => None,
+                None => return,
+            };
             self.window_event(event_loop, id, event);
             self.put_group_back(was);
             return;

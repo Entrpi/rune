@@ -489,6 +489,8 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
         corners,
         corners_ts,
     );
+    #[cfg(target_os = "macos")]
+    super::draw::moving::encode_patch(l, renderer, &mut prepared.encoder, host.app.rt(), prepared.size);
     let captures = host.app.rt_mut().take_frame_captures();
     if !captures.is_empty() {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
