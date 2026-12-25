@@ -257,7 +257,7 @@ impl WindowFrame<'_> {
         };
         macos_native_blocking(
             self.state.shown.is_some(),
-            win.native.moving.busy() || win.native
+            win.native.moving.needs_frame() || win.native
                 .materials
                 .requires_quiet_sync(draws, scale, ignore_live_resize)
                 || win

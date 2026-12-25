@@ -376,9 +376,13 @@ impl WindowFrame<'_> {
         self.host.ensure_edr_observer();
         let _ = self.host.poll_gpu_loss();
         self.state.quiet_step = Some(now.elapsed());
+        #[cfg(target_os = "macos")]
+        let away = self.plan_away();
+        #[cfg(not(target_os = "macos"))]
+        let away = false;
         StepInfo {
             runtime_animating: animating,
-            animating,
+            animating: animating || away,
             dt,
             update_ms: 0.0,
             presents_at: self.state.target,

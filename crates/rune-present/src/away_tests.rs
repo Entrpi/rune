@@ -59,7 +59,8 @@ enum Layer { Gone, Runs { on: Played } }
 #[derive(Clone, Copy, Debug)]
 enum Cover { Bare, Under(Has), Over(Has, f64) }
 
-/// Where a picture of the window has each group, if it does, and how fast it moves it, a refresh.
+/// Where a picture of the window has each group, and how fast it moves it, a refresh. It has nothing of
+/// one that is away.
 type Has = [Option<(f32, f32)>; 2];
 
 struct Group { id: NodeId, by: Mover, fades: bool, spring: Spring, absent: f32, /** Where the app last sent it. */ goal: f32 }
@@ -93,6 +94,11 @@ struct World {
     lag: i64,
     /// By how much of a refresh even a quick frame is late.
     after: f64,
+    /// Refreshes that have a picture of the window older than the app knows, and since when one has.
+    stale: Vec<(i64, i64)>,
+    old: Option<i64>,
+    /// The app knows that its last picture isn't there.
+    failed: bool,
     /// The app itself put something somewhere while a patch hid it, which is seen when that goes.
     hid: bool,
     /// Since when they have to come home.
@@ -109,6 +115,9 @@ impl Group {
 
     /// How far from its place it is, or how faint.
     fn way(&self, pose: Pose) -> f32 { if self.fades { (1.0 - pose.opacity) * self.absent } else { pose.offset.y } }
+
+    /// Whether nothing of it is to be seen where that is, or hardly anything.
+    fn gone(&self, at: f32) -> bool { self.by == Mover::Presence && at >= self.absent * 0.99 }
 
     /// How much of that way it goes a second at `at`.
     fn speed(&self, path: &Path, at: f64) -> f32 {
@@ -130,7 +139,7 @@ impl World {
         for id in groups.iter().map(|g| g.id).chain([OTHER]) { scene.store_mut().set(id, prop::OFFSET, Vec2::ZERO); }
         scene.frame_at(0.0);
         let at_rest = groups.iter().map(|_| Some((0.0, 0.0))).chain([None]).take(2).collect::<Vec<_>>();
-        Self { scene, groups, away: Away::default(), k: 1, last: 0.0, running: false, spins: false, windows: vec![(0, [at_rest[0], at_rest[1]])], layers: vec![(0, [Layer::Gone; 2])], patches: vec![(0, Cover::Bare)], hidden: Vec::new(), excused: Vec::new(), turned: Vec::new(), thrown: Vec::new(), lifts: 0, stays: 0, lag, after, hid: false, asked: None, back: None }
+        Self { scene, groups, away: Away::default(), k: 1, last: 0.0, running: false, spins: false, windows: vec![(0, [at_rest[0], at_rest[1]])], layers: vec![(0, [Layer::Gone; 2])], patches: vec![(0, Cover::Bare)], hidden: Vec::new(), excused: Vec::new(), turned: Vec::new(), thrown: Vec::new(), lifts: 0, stays: 0, lag, after, stale: Vec::new(), old: None, failed: false, hid: false, asked: None, back: None }
     }
 
     /// Where the app has a group.
@@ -254,16 +263,16 @@ impl World {
         // Painted by itself, one that starts while others are away can't join them.
         let late = self.away.is_away() && going.iter().any(|(id, _)| self.away.legs().all(|leg| leg.id != *id));
         let motion = self.away.motion(&self.scene, going, may, late || self.moves(OTHER, Mover::Offset));
+        // The first refresh after the app is done with it.
+        let on = if t.slow < 1.0 { self.k + 1 } else { (now / P + 1e-6).floor() as i64 + 1 };
         let e = self.away.step(Event::Frame { motion, due, seen, soon, period: P });
         let prepares = e.clone().into_iter().find_map(|e| if let Effect::Prepare(legs) = e { Some(legs) } else { None });
-        self.effects(e, self.k + 1, [None; 2]);
+        self.effects(e, on, [None; 2]);
         if prepares.is_some() { let e = self.away.step(Event::Ready(t.fault != Fault::NoSurface)); self.effects(e, self.k + 1, [None; 2]); }
         // One that waited in vain for a frame in time comes home wherever that has it.
         self.asked = self.away.why().filter(|_| self.away.is_away()).map(|_| self.asked.unwrap_or(seen));
         let forced = self.asked.is_some_and(|at| seen - at >= PATIENCE - 1e-9);
         let has = self.has(false);
-        // The first refresh after the app is done with it.
-        let on = if t.slow < 1.0 { self.k + 1 } else { (now / P + 1e-6).floor() as i64 + 1 };
         let ok = t.fault != Fault::NotPresented;
         // The GPU may need longer than the app knows.
         let there = on + self.lag + i64::from(t.fault == Fault::Late);
@@ -275,19 +284,31 @@ impl World {
             if let (Some(a), Some((b, _))) = (has[i].map(|h| h.0).or(starts), self.windows.last().unwrap().1[i]) && (a - b).abs() > 0.6 { self.excused.push((on, there + 1)); }
         }
         if forced && ok { self.excused.push((on, there + 1)); }
+        // One that comes in goes without a new picture of the window. When the last one is late or got lost,
+        // which nobody hears of in time, an older one still has something of it, until the next is there.
+        let there_now = self.windows.iter().rfind(|(r, _)| *r <= on).unwrap().1;
+        if matches!(self.away.state, State::Lifting { new: true, .. }) && !self.failed && self.groups.iter().zip(there_now).any(|(g, has)| has.is_some_and(|(at, _)| !g.gone(at))) {
+            match self.windows.iter().find(|(r, _)| *r > on) { Some((r, _)) => self.stale.push((on, *r)), None => self.old = Some(on) }
+        }
         if ok {
             // A patch waits for the picture it came with, or for a later one.
             if self.away.hands_over() { self.back = None; }
             let waits = self.away.patched() || self.away.patches();
             // Handed over, and dropped by the system.
-            if t.fault != Fault::Lost { self.windows.push((there, has)); if waits { self.back.get_or_insert(there); } }
+            if t.fault != Fault::Lost {
+                self.windows.push((there, has));
+                if waits { self.back.get_or_insert(there); }
+                if let Some(since) = self.old.take() { self.stale.push((since, there)); }
+            }
         }
+        self.away.pictured(ok);
+        self.failed = !ok;
         // As the host does.
         if self.away.changes() { let e = self.away.step(Event::Presented(ok)); self.effects(e, on, has); }
         self.away.after_present(&mut self.scene);
         // A patch keeps what it shows of anything but its groups until the window's own picture is there,
         // which is only looked at between two frames.
-        if self.hid && let Some((r, _)) = self.patches.last().filter(|(r, _)| *r > self.k) { self.excused.push((*r, r + 1 + self.lag)); self.hid = false; }
+        if self.hid { for (r, _) in self.patches.iter().filter(|(r, _)| *r > self.k) { self.excused.push((*r, r + 1 + self.lag)); self.hid = false; } }
         if matches!(t.act, Act::Put(_) | Act::Tween(_) | Act::Gone) {
             self.hid = self.away.patched(); self.excused.push((self.k, on + 3 + self.lag)); }
         if matches!(t.act, Act::Throw(_)) { self.thrown.push((self.k, on + 3)); }
@@ -333,15 +354,18 @@ impl World {
             let s = AHEAD + r as f64 * P;
             let (shown, over) = picture(r);
             match (shown, layers[r as usize][i]) {
-                (Some((y, speed)), layer) if !over || matches!(layer, Layer::Gone) => Ok((y, speed * (1.0 + self.after) as f32 + 0.6, false)),
-                (None, Layer::Runs { on }) if over => {
+                // Or the picture has nothing of it to be seen.
+                (has, Layer::Runs { on }) if over && has.is_none_or(|(at, _)| g.gone(at) || among(&self.stale, r)) => {
                     // At a turn both ways count: one of them moves it up to the turn, the other after it.
                     let speed = (0..=32).map(|i| s - P + f64::from(i) * P / 16.0).map(|t| g.speed(on.on(t), t)).fold(0.0, f32::max);
                     // Frames that are all a little late have it go a little further between two of them.
                     Ok((g.way(on.pose(s)), speed * (P * (1.0 + self.after)) as f32 + 0.6, true))
                 }
+                (Some((y, speed)), layer) if !over || matches!(layer, Layer::Gone) => Ok((y, speed * (1.0 + self.after) as f32 + 0.6, false)),
                 _ if among(&self.hidden, r) => Ok((was_at.get(), 0.0, false)),
                 (Some(_), _) => Err(format!("refresh {r}: shown twice")),
+                // The window never got to know that it was away: it was hardly there, and is gone.
+                (None, _) if g.by == Mover::Presence && was_at.get() > g.absent * 0.97 => Ok((g.absent, 0.0, false)),
                 (None, _) => Err(format!("refresh {r}: not shown")),
             }
         };
@@ -388,7 +412,7 @@ impl World {
         for (i, g) in w.groups.iter().enumerate() {
             let rest = match g.by { Mover::Offset => w.scene.store().target(g.id, prop::OFFSET).unwrap().y, Mover::Presence => w.place(g) };
             if (rest - g.goal).abs() > 0.01 { return Err(format!("rests at {rest}, was sent to {}", g.goal)); }
-            if w.windows.last().unwrap().1[i].is_none_or(|h| (h.0 - rest).abs() > 0.01) { return Err(format!("rests at {:?}, not {rest}", w.windows.last())); }
+            if !g.gone(rest) && w.windows.last().unwrap().1[i].is_none_or(|h| (h.0 - rest).abs() > 0.01) { return Err(format!("rests at {:?}, not {rest}", w.windows.last())); }
         }
         Ok(w)
     }
@@ -717,4 +741,24 @@ fn one_that_is_taken_away_at_once_is_gone_with_the_apps_next_picture() {
         w.frame(t);
         assert!(!w.away.is_away(), "{cast:?}: it has no way out to be seen");
     } }
+}
+
+#[test]
+fn only_what_the_window_shows_twice_or_lacks_needs_another_picture_of_it() {
+    for cast in [(Mover::Presence, Mate::No), (Mover::Presence, Mate::Fades)] {
+        let mut w = World::new((1, 0.0), cast);
+        let mut goes = |to: f32| {
+            let was = w.patches.len();
+            w.frame(turn(Act::To(to), 0.0, Fault::No));
+            assert!(w.away.is_away());
+            for _ in 0..120 { w.frame(QUIET); }
+            w.patches[was..].iter().map(|(_, c)| match c { Cover::Bare => "bare", Cover::Under(_) => "under", Cover::Over(..) => "over" }).collect::<Vec<_>>()
+        };
+        // The window has it, and may not when it goes out. Then it lacks nothing.
+        assert_eq!(goes(180.0), ["under", "bare"], "{cast:?}");
+        // The window hasn't got it yet, and has to have it when it is there.
+        assert_eq!(goes(0.0), ["over", "bare"], "{cast:?}");
+        w.k -= 1;
+        w.check().unwrap();
+    }
 }

@@ -33,6 +33,9 @@ use crate::platform::macos::moving::{GroupLayers, LONGEST, Place, media_now};
     /// The frame under way was stepped after [`WindowFrame::moving_before_step`], and whether something
     /// could go with it.
     prepared: Option<bool>,
+    /// What becomes of the groups is decided already for the frame under way, before it is known whether
+    /// it is drawn at all.
+    planned: bool,
     /// The frame under way has been painted for groups to go that can't after all: some are in it as if
     /// they were there already. Nobody may see it.
     spoiled: bool,
@@ -59,8 +62,6 @@ fn media(at: Instant) -> f64 {
 /// The most that the groups may cover together, in windows: each pixel of it is four bytes. A hand-over
 /// takes one more window for a few refreshes, for the patch.
 const MOST_COVERED: f64 = 1.5;
-/// As many groups are remembered that couldn't go.
-const REFUSED: usize = 64;
 /// So many pixels of what has one colour are enough, each way.
 const PLAIN: i32 = 4;
 /// How long after the step the layers of a frame are handed over, or so: a movement is that much further
@@ -72,18 +73,19 @@ const OLDEST_INPUT: f64 = 60.0;
 impl MovingGroup {
     #[doc(hidden)] pub fn new() -> Self {
         Self {
-            away: Away::default(), layers: GroupLayers::default(), pictures: Vec::new(), drawn: Vec::new(), made_for: ((0, 0), 0.0), refresh: (0.0, 0.0), fate: Arc::default(), whole: false, prepared: None, spoiled: false,
+            away: Away::default(), layers: GroupLayers::default(), pictures: Vec::new(), drawn: Vec::new(), made_for: ((0, 0), 0.0), refresh: (0.0, 0.0), fate: Arc::default(), whole: false, prepared: None, planned: false, spoiled: false,
             stayed: Vec::new(), went: 0, too_old: Default::default(), log: rune_core::env::var_os("RUNE_MOTION_LOG").is_some(),
         }
     }
 
-    /// Groups are away, or the frame under way changes that.
-    #[doc(hidden)] pub fn busy(&self) -> bool { self.away.is_away() || self.away.changes() || self.away.patched() || self.whole }
+    /// The frame under way has to be drawn, whatever the window itself shows: it changes something about
+    /// the groups, or one before it got lost. And while a patch lies over the window with nothing moving
+    /// on it: macOS shows the frame under it, and says so, only when another one comes.
+    #[doc(hidden)] pub fn needs_frame(&self) -> bool { self.whole || self.away.changes() || (self.away.patched() && !self.away.is_away()) }
 
-    /// Another frame is needed: the window goes on making them while groups are away, for that is how it
-    /// learns where the app sends them, and one that was dropped has to be made again. Taking the patch
-    /// away needs none.
-    #[doc(hidden)] pub fn wants_frame(&self) -> bool { self.away.is_away() || self.whole }
+    /// The window goes on stepping while groups are away, for that is how it learns where the app sends
+    /// them, and when they are there.
+    #[doc(hidden)] pub fn keeps_going(&self) -> bool { self.away.leaves_out() }
 
     /// The frame under way has to draw all of the window.
     #[doc(hidden)] pub fn needs_whole(&self) -> bool { self.whole || self.away.changes() }
@@ -107,8 +109,11 @@ impl MovingGroup {
     /// another picture, as the last one was dropped.
     #[doc(hidden)] pub fn settle(&mut self) -> bool {
         let fate = self.fate.swap(Fate::Open as u8, Ordering::AcqRel);
+        if fate != Fate::Open as u8 { self.note(format_args!("the window's picture {}", if fate == Fate::Shown as u8 { "is there" } else { "got lost" })); }
         if fate == Fate::Shown as u8 { let e = self.away.step(Event::Shown); self.act(e); }
-        self.away.patched() && fate == Fate::Dropped as u8
+        let again = self.away.patched() && fate == Fate::Dropped as u8;
+        self.whole |= again;
+        again
     }
 
     /// Does what the state machine asks. Those that touch layers run in the transaction that is open, if one is.
@@ -192,7 +197,7 @@ impl WindowFrame<'_> {
         let ahead = due - (rt.scene.store().now() + step.total());
         g.away.before_step(&mut rt.scene, ahead, due - step.dt);
         g.away.forget(due - OLDEST_INPUT);
-        g.prepared = Some(offered);
+        (g.prepared, g.planned) = (Some(offered), false);
         // What starts while something moves stays with the window anyway.
         rt.paint.leaving.offered = offered && g.away.at_rest();
         g.tell(rt);
@@ -209,9 +214,22 @@ impl WindowFrame<'_> {
             && matches!(l.config.format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb)
     }
 
+    /// After a step of which it isn't known yet whether it is drawn: what becomes of groups that are away.
+    /// If nothing does, and the window shows what it did, nobody has to draw. Returns whether they go on.
+    pub(super) fn plan_away(&mut self) -> bool {
+        if !self.host.win.as_ref().is_some_and(|l| l.native.moving.away.is_away()) { return false; }
+        self.plan_moving();
+        let rt = self.host.app.rt_mut();
+        let Some(l) = self.host.win.as_mut() else { return false };
+        let g = &mut l.native.moving;
+        g.planned = true;
+        g.tell(rt);
+        g.keeps_going()
+    }
+
     /// After the step: what becomes of the groups.
     pub(super) fn plan_moving(&mut self) {
-        if !moves_groups() { return; }
+        if !moves_groups() || self.host.win.as_mut().is_some_and(|l| std::mem::take(&mut l.native.moving.planned)) { return; }
         let frame_time = self.state.frame_time.unwrap_or_else(crate::time::now);
         let rt = self.host.app.rt_mut();
         let Some(l) = self.host.win.as_mut() else { return };
@@ -253,7 +271,7 @@ impl WindowFrame<'_> {
             rune_runtime::runtime::hooks::paint::build(rt);
         }
         if g.away.changes() { g.note(format_args!("changes hands or turns, due {:.3} seen {:.3}", due * 1e3, seen * 1e3)); }
-        if g.away.patches() && let Some(surface) = l.surface.as_ref() { g.layers.find(&l.window, surface); }
+        if (g.away.patches() || g.away.hands_over()) && let Some(surface) = l.surface.as_ref() { g.layers.find(&l.window, surface); }
     }
 }
 
@@ -265,8 +283,8 @@ fn period(l: &Win) -> f64 { l.native.pacing.as_ref().map_or(1.0 / 60.0, |p| p.hw
 #[doc(hidden)] pub fn present_moving(g: &mut MovingGroup, present: impl FnOnce(Option<&mut dyn FnMut() -> Option<f64>>) -> bool) {
     // The next one has them on their way, as ever.
     if std::mem::take(&mut g.spoiled) { g.whole = true; g.note(format_args!("a frame that nobody may see")); return; }
-    if !g.away.changes() { present(None); return; }
-    let shown = if g.away.patches() {
+    if !g.away.changes() { let shown = present(None); g.away.pictured(shown); return; }
+    let shown = if g.away.patches() || g.away.hands_over() {
         // The layers mustn't be seen later than the frame, and it not before the patch that covers them.
         present(Some(&mut || {
             let mut tx = GroupLayers::transaction();
@@ -284,6 +302,7 @@ fn period(l: &Win) -> f64 { l.native.pacing.as_ref().map_or(1.0 / 60.0, |p| p.hw
         shown
     };
     if !shown { let effects = g.away.step(Event::Presented(false)); g.act(effects); }
+    g.away.pictured(shown);
     g.layers.drop_drawn();
 }
 
@@ -312,16 +331,14 @@ impl Host {
                     (crop, crop)
                 };
                 g.layers.draw(gpu, renderer, encoder, (*id, p.veil), p.sid, crop, Place { shown, clip: p.clip, scale, anchor: p.anchor })
-            }) && g.layers.make_patch(gpu, renderer, (l.config.width, l.config.height), f64::from(scale));
+            }) && (!g.away.patches() || g.layers.make_patch(gpu, renderer, (l.config.width, l.config.height), f64::from(scale)));
             let effects = g.away.step(Event::Ready(ok));
             g.act(effects);
             if !ok {
                 g.layers.drop_drawn();
                 let leaving = &mut self.app.rt_mut().paint.leaving;
                 g.spoiled = !leaving.finished.is_empty();
-                // Not again: it would cost a frame each time.
-                if leaving.refused.len() + g.pictures.len() > REFUSED { leaving.refused.clear(); }
-                leaving.refused.extend(g.pictures.iter().map(|(id, _)| *id));
+                for (id, _) in &g.pictures { leaving.refuse(*id); }
             }
             g.drawn.clone_from(&g.pictures);
             g.made_for = ((l.config.width, l.config.height), l.window.scale_factor() as f32);

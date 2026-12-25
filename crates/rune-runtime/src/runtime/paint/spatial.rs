@@ -757,6 +757,18 @@ impl SpatialTree {
         self.scratch[sid] = FlattenSlot { off_pt: w_pt, phase_px, vis_win: intersect(p_slot.vis_win, clip), fade_parent: fp, snap_int_y };
     }
 
+    /// [`Self::content_hash`] of all scopes but some: 0 if there are no others.
+    #[doc(hidden)] pub fn content_hash_without(&self, left_out: impl Fn(NodeId) -> bool) -> u64 {
+        let (mut h, mut any) = (rune_motion::Fx::default(), false);
+        for (sid, node) in self.nodes.iter().enumerate().skip(1) {
+            if self.entries.get(sid).is_some_and(|e| left_out(e.node_id)) { continue; }
+            h.write_usize(sid);
+            h.write(bytemuck::bytes_of(node));
+            any = true;
+        }
+        if any { h.finish().max(1) } else { 0 }
+    }
+
     fn recompute_hash(&mut self, len: usize) {
         let mut h = rune_motion::Fx::default();
         h.write_usize(len);

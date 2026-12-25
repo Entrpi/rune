@@ -72,8 +72,7 @@ pub fn choose(rt: &mut RuntimeCore) {
     if all.is_empty() {
         if !offered { return; }
         let (movers, others) = movers(rt, &[]);
-        let cannot = |id: NodeId| rt.paint.leaving.refused.contains(&id) || rt.paint.leaving.unfit.contains(&id);
-        if others || !movers.iter().all(|&(id, by)| starts(rt, id, by) && !cannot(id)) { return; }
+        if others || !movers.iter().all(|&(id, by)| starts(rt, id, by) && !rt.paint.leaving.cannot(id)) { return; }
         all = movers;
     }
     let taken: Vec<Taken> = all.iter().map(|&(id, by)| Taken { id, by, veil: by == Mover::Presence && veils(rt, id, &all) }).collect();

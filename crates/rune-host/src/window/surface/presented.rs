@@ -274,6 +274,14 @@ impl NativeViewStamp {
     outlines_gen: u64, spatial_hash: u64,
 }
 
+/// Where everything in the window's picture is. It has nothing of the groups that are away, wherever
+/// those are.
+#[inline]
+fn places(rt: &RuntimeCore) -> u64 {
+    let (spatial, away) = (&rt.paint.spatial, &rt.paint.leaving.away);
+    if away.is_empty() { spatial.content_hash() } else { spatial.content_hash_without(|id| away.iter().any(|(other, _)| *other == id)) }
+}
+
 impl PresentedMeta {
     #[inline]
     fn sample(
@@ -299,7 +307,7 @@ impl PresentedMeta {
             has_compositor_markers: rt.paint.has_compositor_markers(),
             atlas_rasterized: rt.text.atlas.rasterized(),
             atlas_resets: rt.text.atlas.resets(),
-            outlines_gen: rt.text.atlas.outlines.generation(), spatial_hash: rt.paint.spatial.content_hash(),
+            outlines_gen: rt.text.atlas.outlines.generation(), spatial_hash: places(rt),
         }
     }
 }

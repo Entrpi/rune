@@ -181,8 +181,9 @@ enum State {
     Rest,
     /// The window draws what is on its way.
     Moves,
-    /// The frame under way takes them there; `ready` once their surfaces are.
-    Lifting { legs: Legs, ready: bool },
+    /// The frame under way takes them there; `ready` once their surfaces are. They are `new` when the
+    /// window shows nothing of them yet, so that it needs no other picture for them to go.
+    Lifting { legs: Legs, ready: bool, new: bool },
     Away { all: Vec<Going>, back: Back },
     /// The frame under way turns some.
     Turning { all: Vec<Going>, back: Back, at: f64 },
@@ -268,6 +269,8 @@ pub struct Away {
     /// Up to when anything older has been forgotten.
     forgotten: f64,
     why: Option<Home>,
+    /// The window's last picture didn't get to the screen, so an older one is there.
+    behind: bool,
 }
 
 impl Away {
@@ -303,13 +306,16 @@ impl Away {
 
     /// Whether the frame under way comes with a patch. It and the window's picture then have to be
     /// handed over together, for the picture mustn't get to the screen first.
-    pub fn patches(&self) -> bool { self.redo.is_some() || self.hands_over() }
+    pub fn patches(&self) -> bool { self.redo.is_some() || matches!(self.state, State::Lifting { new: false, .. } | State::Landing { .. }) }
 
     /// Whether the frame under way changes who shows the groups.
     pub fn hands_over(&self) -> bool { matches!(self.state, State::Lifting { .. } | State::Landing { .. }) }
 
     /// Whether the frame under way changes who shows the groups, or a path, or the patch.
-    pub fn changes(&self) -> bool { self.patches() || matches!(self.state, State::Turning { .. }) }
+    pub fn changes(&self) -> bool { self.redo.is_some() || self.hands_over() || matches!(self.state, State::Turning { .. }) }
+
+    /// Whether a picture of the window that was due has been handed to the screen.
+    pub fn pictured(&mut self, ok: bool) { self.behind = !ok; }
 
     /// Why groups last stayed home or go back, since some last went.
     pub fn why(&self) -> Option<Home> { self.why }
@@ -450,7 +456,9 @@ impl Away {
                         // a pause has run on since the last frame, unseen.
                         let late = |path: Path| soon - due + (self.first - path.start()).max(0.0);
                         let legs: Legs = now.iter().filter_map(|&(id, by, does)| if let Does::Goes(path) = does { Some(Leg { id, by, path: path.later(late(path)) }) } else { None }).collect();
-                        (self.state, self.redo) = (State::Lifting { legs: legs.clone(), ready: false }, None);
+                        // A patch that is still there lies over all of it.
+                        let new = self.patch.is_none() && !self.behind && legs.iter().all(|leg| leg.path.brings_in());
+                        (self.state, self.redo) = (State::Lifting { legs: legs.clone(), ready: false, new }, None);
                         return Effects::one(Effect::Prepare(legs));
                     }
                     Motion::Of(_, may) => { self.why = Some(may.err().unwrap_or(Home::MidWay)); State::Moves }
@@ -495,6 +503,12 @@ impl Away {
                 let turned = all.iter().any(|g| g.owed.is_some());
                 if put || (there && !turned) {
                     let rests = resting(&now);
+                    // The window has been without them all along, and still is.
+                    if !put && self.patch.is_none() && now.iter().all(|(.., does)| *does == Does::Rests(None)) {
+                        self.was(seen, Some(legs(&all)));
+                        self.state = if may == Err(Home::OtherMotion) { State::Moves } else { State::Rest };
+                        return Effects::one(Effect::Hide);
+                    }
                     self.state = State::Landing { all, at: seen, moves: rests.is_none() || may == Err(Home::OtherMotion), rests };
                     return Effects::none();
                 }
@@ -528,12 +542,12 @@ impl Away {
         let redo = self.redo.take();
         let of = |legs: &Legs| legs.iter().map(|leg| (leg.id, leg.by)).collect();
         match std::mem::take(&mut self.state) {
-            State::Lifting { legs, ready: true } if ok => {
+            State::Lifting { legs, ready: true, new } if ok => {
                 self.was(legs.iter().map(|leg| leg.path.start()).fold(f64::INFINITY, f64::min), None);
                 self.why = None;
-                self.patch = Some(Patch { of: of(&legs), rests: None });
+                self.patch = (!new).then(|| Patch { of: of(&legs), rests: None });
                 self.state = State::Away { all: legs.iter().map(|leg| Going { leg: *leg, track: leg.path, owed: None, app: App::Same }).collect(), back: None };
-                Effects::two(Effect::Under, Effect::Show(legs))
+                if new { Effects::one(Effect::Show(legs)) } else { Effects::two(Effect::Under, Effect::Show(legs)) }
             }
             State::Lifting { ready, .. } => { self.state = State::Moves; if ready { Effects::one(Effect::Whole) } else { Effects::none() } }
             State::Turning { mut all, back, at } if ok => {

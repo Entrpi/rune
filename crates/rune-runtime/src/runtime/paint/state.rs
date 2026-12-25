@@ -34,10 +34,11 @@ use super::*;
 #[doc(hidden)] pub struct Leaving {
     /// The window could give some away with the next paint. That uses the offer up.
     #[doc(hidden)] pub offered: bool,
-    /// Those that couldn't be drawn by themselves when it came to it.
-    #[doc(hidden)] pub refused: Vec<rune_motion::NodeId>,
-    /// Those that were painted to go and then couldn't. While they are there they aren't tried again, for
-    /// that takes a second paint.
+    /// Those that couldn't be drawn by themselves when it came to it, and how often. Each time costs a
+    /// frame, so after [`Self::TRIES`] they aren't tried any more.
+    #[doc(hidden)] pub refused: Vec<(rune_motion::NodeId, u8)>,
+    /// Those that were to go and then couldn't. While they are there they aren't tried again, for a frame
+    /// painted for them has to be painted twice.
     #[doc(hidden)] pub unfit: Vec<rune_motion::NodeId>,
     /// Those that are away, and what moves each.
     #[doc(hidden)] pub away: Vec<(rune_motion::NodeId, rune_motion::Mover)>,
@@ -57,6 +58,23 @@ use super::*;
 }
 
 impl Leaving {
+    const TRIES: u8 = 3;
+    /// As many are remembered that couldn't be drawn.
+    const REMEMBERED: usize = 64;
+
+    /// `id` couldn't be drawn by itself.
+    #[doc(hidden)] pub fn refuse(&mut self, id: rune_motion::NodeId) {
+        self.unfit.push(id);
+        if let Some((_, times)) = self.refused.iter_mut().find(|(other, _)| *other == id) { *times = times.saturating_add(1); return; }
+        if self.refused.len() == Self::REMEMBERED { self.refused.remove(0); }
+        self.refused.push((id, 1));
+    }
+
+    /// Whether `id` isn't to be tried.
+    #[doc(hidden)] pub fn cannot(&self, id: rune_motion::NodeId) -> bool {
+        self.unfit.contains(&id) || self.refused.iter().any(|&(other, times)| other == id && times >= Self::TRIES)
+    }
+
     /// How `id` is taken, if it is painted to be shown by itself: as it is at rest, for somebody else to
     /// move.
     #[doc(hidden)] pub fn takes(&self, id: rune_motion::NodeId) -> Option<Taken> { self.taken.iter().find(|t| t.id == id).copied() }

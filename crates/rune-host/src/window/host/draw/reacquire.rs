@@ -88,6 +88,7 @@ impl WindowFrame<'_> {
                 }
             }
             self.plan_moving();
+            info.animating |= self.host.win.as_ref().is_some_and(|l| l.native.moving.keeps_going());
             if need_reacquire {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }

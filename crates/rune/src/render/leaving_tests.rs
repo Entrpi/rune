@@ -463,6 +463,18 @@ fn one_that_could_not_go_is_not_tried_again_before_it_comes_anew() {
         taken.len()
     };
     assert_eq!([turn(true, true), turn(false, false), turn(true, false), turn(false, false)], [1, 0, 1, 1]);
+    // One that can't be drawn when it comes to it gets three tries.
+    let mut rt = new("dialog", 1.0);
+    let tries: Vec<_> = (0..10).map(|k| {
+        rt.core_mut().paint.leaving.offered = true;
+        rt.update(move |s, _| s.open = k % 2 == 0);
+        rt.frame(1.0 / 120.0);
+        let taken: Vec<_> = rt.core().paint.leaving.taken.iter().map(|t| t.id).collect();
+        for id in &taken { rt.core_mut().paint.leaving.refuse(*id); }
+        for _ in 0..240 { rt.frame(1.0 / 120.0); }
+        taken.len()
+    }).collect();
+    assert_eq!(tries, [1, 0, 1, 0, 1, 0, 0, 0, 0, 0]);
 }
 
 #[test]
