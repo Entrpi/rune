@@ -197,6 +197,37 @@ fn input_finds_a_group_where_it_was_and_leaves_no_trace() {
     } }
 }
 
+/// The same for what comes in: input finds it where it was in an app that paints it on its way itself.
+#[test]
+fn input_finds_what_comes_in_where_it_was() {
+    for way in ["drawer", "sheet"] { for scale in [1.0, 1.5] {
+        let look = |rt: &Runtime<State>| (0..40).flat_map(|y| (0..20).map(move |x| (9.5 + 19.7 * x as f32, 3.5 + 7.3 * y as f32))).map(|(x, y)| rt.element_at(x, y).map(|p| format!("{:?}", p.key))).collect::<Vec<_>>();
+        let start = |offered: bool| {
+            let mut rt = new(way, scale);
+            rt.core_mut().paint.leaving.offered = offered;
+            rt.update(|s, _| s.open = true);
+            rt.frame(1.0 / 120.0);
+            rt
+        };
+        // As it is painted today, some frames on the way.
+        let mut plain = start(false);
+        let seen: Vec<_> = (0..30).map(|_| { plain.frame(1.0 / 120.0); look(&plain) }).collect();
+        assert!(seen[8] != seen[16], "{way}: it moves under the pointer");
+        let mut rt = start(true);
+        let all = all_of(&rt, &[], way);
+        rt.core_mut().paint.leaving.away = all.iter().map(|g| (g.0, g.1)).collect();
+        let (id, by, _) = *all.iter().find(|g| if let Shows::Picture(p) = g.2 { p.veil.is_some() } else { false }).expect("the panel");
+        let places: Vec<_> = (0..30).map(|_| { rt.frame(1.0 / 120.0); rt.core().scene.pose(id, by).unwrap().offset }).collect();
+        for at in [8, 12, 16, 24] {
+            let was = rt.core_mut().paint.spatial.put_group(id, places[at], scale).expect("it was elsewhere");
+            let found = look(&rt);
+            let wrong = found.iter().zip(&seen[at]).filter(|(a, b)| a != b).count();
+            assert!(wrong == 0, "{way} at {scale}, frame {at}: {wrong} of {} places", found.len());
+            rt.core_mut().paint.spatial.put_back(was, places[at], scale);
+        }
+    } }
+}
+
 /// The window without the group, with the group's own picture laid over it where the group is, is the
 /// window as it always was. The way Core Animation puts them together, in the colours they are stored in.
 #[test]
