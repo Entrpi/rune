@@ -586,7 +586,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         let carets = crate::platform::macos::caret::CaretLayers::new(materials.present_flag());
         #[cfg(target_os = "macos")]
-        let moving = crate::window::host::draw::moving::MovingGroup::new(materials.present_flag());
+        let moving = crate::window::host::draw::moving::MovingGroup::new();
         #[cfg(target_os = "macos")]
         let slot_wake = {
             let handle = self.native_handle.clone();

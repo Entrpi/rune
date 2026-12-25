@@ -196,8 +196,10 @@ impl MetalQueue {
     }
 
     /// Returns whether the drawable was handed to the screen, and not dropped because the surface was
-    /// hidden meanwhile or the device lost.
-    pub(super) fn present_direct(&self, output: &MetalOutput) -> bool {
+    /// hidden meanwhile or the device lost. `first`, if there is one, runs before the screen can have it
+    /// and once the GPU has the work for it; then the answer is whether that ran. The screen doesn't have
+    /// it before the time `first` returns, on `CACurrentMediaTime`'s clock.
+    pub(super) fn present_direct(&self, output: &MetalOutput, first: Option<&mut dyn FnMut() -> Option<f64>>) -> bool {
         let Some(drawable) = &output.drawable else { return false };
         let mtl_drawable: &MTLDrawable = drawable;
         let is_current = || {
@@ -225,7 +227,7 @@ impl MetalQueue {
                     Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
                 }
             };
-            let wait_cb = if !output.transaction {
+            let wait_cb = if !output.transaction && first.is_none() {
                 shown = match &output.present_gate {
                     Some((gate, acquired)) => gate.run_if_current(*acquired, || cb.present_drawable(mtl_drawable)).is_some(),
                     None => { cb.present_drawable(mtl_drawable); true }
@@ -240,17 +242,26 @@ impl MetalQueue {
             st.frames.push_back(FrameEntry {
                 surface_id: output.surface_id,
                 value,
-                transaction: wait_cb.is_some(),
+                transaction: output.transaction && wait_cb.is_some(),
             });
             wait_cb
         };
         if let Some(cb) = wait_cb {
             cb.wait_until_scheduled();
+            let from = if let Some(first) = first {
+                if !is_current() { return false; }
+                shown = true;
+                // One in a transaction of its own goes when that does.
+                first().filter(|_| !output.transaction)
+            } else {
+                None
+            };
+            let present = || match from { Some(at) => mtl_drawable.present_at_time(at), None => mtl_drawable.present() };
             // Re-check under the gate lock after `wait_until_scheduled()` so a hide during the
             // wait or a full hide–restore cycle cannot present a stale drawable.
-            shown = match &output.present_gate {
-                Some((gate, acquired)) => gate.run_if_current(*acquired, || mtl_drawable.present()).is_some(),
-                None => { mtl_drawable.present(); true }
+            shown |= match &output.present_gate {
+                Some((gate, acquired)) => gate.run_if_current(*acquired, present).is_some(),
+                None => { present(); true }
             };
         }
         shown

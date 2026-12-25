@@ -159,8 +159,8 @@ use super::*;
         }
         let caret_was_failed = l.native.carets.setup_failed();
         l.native.moving.watch(&frame);
-        crate::window::host::draw::moving::present_moving(l, |l| {
-            let native = &mut l.native;
+        let native = &mut l.native;
+        crate::window::host::draw::moving::present_moving(&mut native.moving, |first| {
             let mut shown = false;
             native
                 .dot_cycles
@@ -171,7 +171,7 @@ use super::*;
                             native.native_views.present(nv_draws, scale, || {
                                 native
                                     .materials
-                                    .present(draws, scale, || shown = frame.present_shown())
+                                    .present(draws, scale, || shown = match first { Some(first) => frame.present_after(first), None => frame.present_shown() })
                             })
                         })
                 });

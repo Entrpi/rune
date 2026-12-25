@@ -644,6 +644,10 @@ impl NoopSurfaceTexture {
     /// Nothing gets to a screen.
     #[inline]
     pub fn present_shown(self) -> bool { false }
+
+    /// Nothing gets to a screen, so nothing comes before it.
+    #[inline]
+    pub fn present_after(self, _: &mut dyn FnMut() -> Option<f64>) -> bool { false }
 }
 
 /// Headless surface that refuses every configuration (matching `wgpu/noop` and

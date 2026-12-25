@@ -11,11 +11,13 @@
 //! the frame never gets there, nothing has changed.
 //!
 //! A picture and a layer that change together don't get to the screen together: on a Mac the layer is
-//! a refresh earlier, whatever transaction they share. Two layers do. So with the frame that changes
-//! who shows the group comes a *patch*, a layer with the window's whole new picture ([`Effect::Patch`]).
-//! From then on the screen has the new picture, whenever the window's own gets there, and once that is
-//! known ([`Event::Shown`]) the patch goes. The group is there once in every refresh, however long the
-//! app is busy in between.
+//! a refresh earlier, whatever transaction they share. So with the frame that changes who shows the
+//! group comes a *patch*, a layer with the window's whole new picture ([`Effect::Under`] and
+//! [`Effect::Over`]). One that takes the group away lies under it, at once: the picture has nothing in
+//! it that moves. One that has the group again lies over everything, from the refresh its picture is
+//! made for. From then on the screen has the new picture, whenever the window's own gets there, and
+//! once that is known ([`Event::Shown`]) the patch goes. The group is there once in every refresh,
+//! however long the app is busy in between.
 
 use rune_core::machine::Effects;
 use rune_motion::{AnimationStore, NoPath, NodeId, Path, Prop, Vec2};
@@ -92,16 +94,19 @@ pub enum Effect {
     /// Draw the group into a surface of its own, and answer [`Event::Ready`]. Until that is `true`
     /// the window draws it.
     Prepare(Leg),
-    /// With this frame: the layer appears on this path.
+    /// With this frame: the layer appears on this path, in place of one that is still under a patch.
     Show(Leg),
     /// The layer goes on along `to` from `at` on, and along `from` until then.
     Turn { from: Leg, to: Leg, at: f64 },
-    /// With this frame: the layer goes, the window has the group again.
+    /// The layer goes.
     Hide,
-    /// With this frame: a layer with the picture the window has from now on comes over the window, in
-    /// place of an earlier one.
-    Patch,
-    /// The patch goes: the window's own picture is on the screen.
+    /// With this frame: a layer with the picture the window has from now on, over the window and under
+    /// the group's layer, in place of whatever patch is there.
+    Under,
+    /// With this frame, but to be seen from this time on: a layer with the picture the window has from
+    /// then on, over everything of ours.
+    Over(f64),
+    /// Every patch goes: the window's own picture is on the screen.
     Bare,
     /// A movement stays with the window, or goes back to it before its end: to be counted.
     Stays(Home),
@@ -197,6 +202,9 @@ pub struct Away {
     redo: Option<Patch>,
     /// How far the screen's clock is ahead of the store's.
     ahead: f64,
+    /// When the frame under way can be seen, and how long a refresh takes.
+    seen: f64,
+    period: f64,
     /// What the screen showed before, each until when: a group on its way, or none, when the window had
     /// all. Oldest first.
     past: Vec<(f64, Option<Leg>)>,
@@ -321,7 +329,11 @@ impl Away {
                 Effects::none()
             }
             Event::Presented(ok) => self.presented(ok),
-            Event::Shown => if self.patch.take().is_some() { Effects::one(Effect::Bare) } else { Effects::none() },
+            Event::Shown => match self.patch.take() {
+                None => Effects::none(),
+                Some(_) if self.leg().is_some() => Effects::one(Effect::Bare),
+                Some(_) => Effects::two(Effect::Hide, Effect::Bare),
+            },
             Event::GiveBack(why) => {
                 // The frame under way was never shown.
                 let effects = if self.changes() { self.step(Event::Presented(false)) } else { Effects::none() };
@@ -329,8 +341,10 @@ impl Away {
                 effects
             }
             Event::Drop => {
-                let mut effects = if self.patch.take().is_some() { Effects::one(Effect::Bare) } else { Effects::none() };
-                if self.leg().is_some() { effects.push(Effect::Hide); }
+                let patched = self.patch.take().is_some();
+                let mut effects = if patched { Effects::one(Effect::Bare) } else { Effects::none() };
+                // The layer may still lie under the patch.
+                if patched || self.leg().is_some() { effects.push(Effect::Hide); }
                 if self.leg().is_some() || self.left_out().is_some() { effects.push(Effect::Whole); }
                 if !matches!(self.state, State::Rest) { self.state = State::Moves; }
                 self.redo = None;
@@ -341,6 +355,7 @@ impl Away {
     }
 
     fn frame(&mut self, motion: Motion, due: f64, seen: f64, period: f64) -> Effects<Effect> {
+        (self.seen, self.period) = (seen, period);
         match self.state {
             State::Rest | State::Moves => {
                 let rested = self.state == State::Rest;
@@ -406,7 +421,7 @@ impl Away {
                 self.why = None;
                 self.patch = Some(Patch { id: leg.id, rests: None });
                 self.state = State::Away { leg, track: leg.path, owed: None, back: None };
-                Effects::two(Effect::Show(leg), Effect::Patch)
+                Effects::two(Effect::Under, Effect::Show(leg))
             }
             State::Lifting { ready, .. } => { self.state = State::Moves; if ready { Effects::one(Effect::Whole) } else { Effects::none() } }
             State::Turning { from, to, track, back, at } if ok => {
@@ -414,16 +429,15 @@ impl Away {
                 self.state = State::Away { leg: to, track, owed: None, back };
                 Effects::one(Effect::Turn { from, to, at })
             }
-            // The next frame finds the turn again.
-            State::Turning { from, track, back, .. } => { self.state = State::Away { leg: from, track, owed: None, back }; Effects::none() }
+            State::Turning { from, to, track, back, .. } => { self.state = State::Away { leg: from, track, owed: Some(to.path), back }; Effects::none() }
             State::Landing { from, at, rests, .. } if ok => {
                 self.was(at, Some(from));
                 self.patch = Some(Patch { id: from.id, rests });
                 self.state = if rests.is_some() { State::Rest } else { State::Moves };
-                Effects::two(Effect::Hide, Effect::Patch)
+                Effects::one(Effect::Over(at - 0.5 * self.period))
             }
             State::Landing { from, track, owed, .. } => { self.state = State::Away { leg: from, track, owed, back: None }; Effects::one(Effect::Whole) }
-            State::Rest | State::Moves if ok && redo.is_some() => { self.patch = redo; Effects::one(Effect::Patch) }
+            State::Rest | State::Moves if ok && redo.is_some() => { self.patch = redo; Effects::one(Effect::Over(self.seen - 0.5 * self.period)) }
             State::Rest | State::Moves | State::Away { .. } => Effects::none(),
         }
     }

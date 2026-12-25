@@ -421,12 +421,21 @@ impl SurfaceTexture {
     /// or synchronous Core Animation transaction).
     pub fn present(self) { let _ = self.present_shown(); }
 
+    /// Runs `first` once the GPU has this frame's work, and then presents: what `first` changes about
+    /// layers can use what the frame draws, and isn't seen later than the frame. The frame isn't seen
+    /// before the time `first` returns, on `CACurrentMediaTime`'s clock. Returns whether `first` ran. It doesn't when the window was hidden meanwhile, or the device was lost.
+    #[must_use]
+    pub fn present_after(mut self, first: &mut dyn FnMut() -> Option<f64>) -> bool {
+        let (Some(queue), Some(output)) = (self.queue.take(), self.output.take()) else { return false };
+        queue.present_direct(&output, Some(first))
+    }
+
     /// [`Self::present`], and whether the drawable was handed to the screen. It isn't when the window
     /// was hidden meanwhile, or the device was lost.
     #[must_use]
     pub fn present_shown(mut self) -> bool {
         let (Some(queue), Some(output)) = (self.queue.take(), self.output.take()) else { return false };
-        queue.present_direct(&output)
+        queue.present_direct(&output, None)
     }
 }
 

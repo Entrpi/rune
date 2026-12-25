@@ -13,9 +13,7 @@
 #![allow(unsafe_code)]
 #![cfg_attr(not(feature = "metal-backend"), allow(dead_code, unused_imports))]
 
-use std::cell::Cell;
 use std::ffi::c_void;
-use std::rc::Rc;
 
 use rune_motion::{Path, Vec2};
 use rune_present::away::Played;
@@ -26,7 +24,6 @@ use rune_objc::quartz_core::{CAMetalLayer, kCAAnimationLinear, kCAFillModeBoth};
 use rune_objc::{AnyObject, CGFloat, CGPoint, NO, NSString, Retained, YES, lookup_class, msg_send};
 
 use super::dot_cycle::{DotCycleLayers, Transaction, cg_rect, new_layer};
-use crate::window::shell_hooks::PresentFlag;
 
 unsafe extern "C" {
     fn CGColorSpaceCopyPropertyList(space: *const CGColorSpace) -> *const c_void;
@@ -36,8 +33,10 @@ unsafe extern "C" {
 
 /// Above the window's picture (`1.0`), below what is always the system's (spinners, `1.5`).
 const Z: CGFloat = 1.25;
-/// Among our own layers: the patch lies under the group.
-const Z_PATCH: CGFloat = -1.0;
+/// Among our own layers, where the group's is at 0: a patch it leaves the window under, and one it comes
+/// home with.
+const Z_UNDER: CGFloat = -1.0;
+const Z_OVER: CGFloat = 1.0;
 /// Points in time a path is sampled at, a second. The system goes straight between them.
 const RATE: f64 = 240.0;
 /// The longest path worth sampling, in seconds.
@@ -81,27 +80,35 @@ struct Shown {
 /// The window's picture in a layer over the window, once it is added to `host`.
 struct Patch { host: Retained<AnyObject>, layer: Retained<AnyObject>, surface: Surface }
 
+impl Patch {
+    fn go(self) {
+        // SAFETY: our own live layer, on the main thread.
+        unsafe { let (): () = msg_send![&*self.layer, removeFromSuperlayer]; }
+    }
+}
+
 /// The layers of one window's moving group.
 pub(crate) struct GroupLayers {
     base: DotCycleLayers,
-    flag: Rc<Cell<PresentFlag>>,
     /// For the frame under way.
     drawn: Option<Drawn>,
     next_patch: Option<Patch>,
     shown: Option<Shown>,
-    patch: Option<Patch>,
+    /// Each with the time it is seen from, oldest first. One whose time has come covers those before it.
+    patches: Vec<(f64, Patch)>,
 }
 
 /// macOS's clock for what is on the screen.
 pub(crate) fn media_now() -> f64 { rune_objc::quartz_core::current_media_time() }
 
-impl GroupLayers {
-    pub(crate) fn new(flag: Rc<Cell<PresentFlag>>) -> Self { Self { base: DotCycleLayers::new(flag.clone()), flag, drawn: None, next_patch: None, shown: None, patch: None } }
+impl Default for GroupLayers {
+    fn default() -> Self { Self { base: DotCycleLayers::new(Default::default()), drawn: None, next_patch: None, shown: None, patches: Vec::new() } }
+}
 
-    /// Whether the next drawable has to be presented in a transaction, so that it and the layers get
-    /// to the screen together. Returns whether one acquired already has to be acquired again.
-    pub(crate) fn together(&mut self, on: bool, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>) -> bool {
-        if self.base.root_layer.is_none() && on && let Some(view) = super::geometry::rune_content_view(window) {
+impl GroupLayers {
+    /// Finds the window's own layers, which ours lie over and whose colours they have.
+    pub(crate) fn find(&mut self, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>) {
+        if self.base.root_layer.is_none() && let Some(view) = super::geometry::rune_content_view(window) {
             view.set_wants_layer(true);
             // SAFETY: a live layer-backed view on the main thread; `layer` is null or live.
             self.base.root_layer = unsafe { let root: *mut AnyObject = msg_send![&*view, layer]; Retained::retain_raw(root) };
@@ -109,25 +116,6 @@ impl GroupLayers {
         if self.base.metal.is_none() {
             // SAFETY: the layer is live for the closure, and retained by it.
             self.base.metal = crate::gpu::with_layer(surface, |layer| unsafe { Retained::retain_raw(std::ptr::from_ref(layer).cast_mut()) }).flatten();
-        }
-        match self.set_flag(on) {
-            Some(on) => { super::present_with_transaction(surface, on); on }
-            None => false,
-        }
-    }
-
-    fn set_flag(&self, on: bool) -> Option<bool> {
-        let mut flag = self.flag.get();
-        let out = flag.group(on);
-        self.flag.set(flag);
-        out
-    }
-
-    /// After the present: later ones needn't wait for a transaction.
-    pub(crate) fn apart(&self) {
-        if let Some(on) = self.set_flag(false) && let Some(metal) = self.base.metal.as_deref() {
-            // SAFETY: a live retained `CAMetalLayer` on the main thread.
-            unsafe { let (): () = msg_send![metal, setPresentsWithTransaction: rune_objc::objc_bool(on)]; }
         }
     }
 
@@ -185,7 +173,6 @@ impl GroupLayers {
         // takes as its contents.
         unsafe {
             let Some(layer) = new_layer(scale) else { return false };
-            let (): () = msg_send![&*layer, setZPosition: Z_PATCH];
             let (): () = msg_send![&*layer, setOpaque: YES];
             let (): () = msg_send![&*layer, setFrame: cg_rect([0.0, 0.0, f64::from(size.0) / scale, f64::from(size.1) / scale])];
             let (): () = msg_send![&*layer, setContents: surface.raw.0];
@@ -200,20 +187,37 @@ impl GroupLayers {
         renderer.draw_timed(encoder, &patch.surface.texture.create_view(&rune_gpu::TextureViewDescriptor::default()), clear, None);
     }
 
-    /// Lays the picture last drawn over the window, in place of an earlier one. In the transaction that is open.
-    pub(crate) fn cover(&mut self) {
-        self.bare();
+    /// Lays the picture last drawn over the window: under the group and at once, in place of every
+    /// earlier one, or over everything and seen `from` that time on, however busy the app is then. In
+    /// the transaction that is open.
+    pub(crate) fn cover(&mut self, from: Option<f64>) {
+        let now = media_now();
+        if from.is_none() { self.bare(); }
+        // Those that nobody has seen since the next one's time came.
+        while self.patches.get(1).is_some_and(|(at, _)| *at <= now) { let (_, patch) = self.patches.remove(0); patch.go(); }
         let Some(patch) = self.next_patch.take() else { return };
-        // SAFETY: live layers of our own on the main thread, inside an open transaction.
-        unsafe { let (): () = msg_send![&*patch.host, addSublayer: patch.layer.as_ptr()]; }
-        self.patch = Some(patch);
+        // SAFETY: live layers of our own and new objects on the main thread, inside an open transaction.
+        unsafe {
+            let z = if from.is_some() { Z_OVER } else { Z_UNDER };
+            let (): () = msg_send![&*patch.layer, setZPosition: z];
+            if let Some(from) = from.filter(|at| *at > now) && let Some(class) = lookup_class(c"CABasicAnimation")
+                && let Some(anim) = Retained::<AnyObject>::retain_raw(msg_send![class, animationWithKeyPath: NSString::from_str("opacity").as_objc_ptr()])
+            {
+                // Not to be seen until then.
+                let none = NSNumber::new_f64(0.0);
+                let (): () = msg_send![&*anim, setFromValue: none.as_ptr()];
+                let (): () = msg_send![&*anim, setToValue: none.as_ptr()];
+                let (): () = msg_send![&*anim, setBeginTime: now - 1.0];
+                let (): () = msg_send![&*anim, setDuration: from - now + 1.0];
+                let (): () = msg_send![&*patch.layer, addAnimation: anim.as_ptr(), forKey: NSString::from_str("from").as_objc_ptr()];
+            }
+            let (): () = msg_send![&*patch.host, addSublayer: patch.layer.as_ptr()];
+        }
+        self.patches.push((from.unwrap_or(now), patch));
     }
 
-    /// Takes the patch away. In the transaction that is open, or at once.
-    pub(crate) fn bare(&mut self) {
-        // SAFETY: our own live layer, on the main thread.
-        if let Some(patch) = self.patch.take() { unsafe { let (): () = msg_send![&*patch.layer, removeFromSuperlayer]; } }
-    }
+    /// Takes every patch away. In the transaction that is open, or at once.
+    pub(crate) fn bare(&mut self) { for (_, patch) in self.patches.drain(..) { patch.go(); } }
 
     /// Shows what was last drawn, on `path`. In the transaction that is open.
     pub(crate) fn show(&mut self, path: &Path) {
@@ -255,12 +259,10 @@ impl GroupLayers {
         self.hide();
         self.bare();
         tx.commit();
-        // While the window's layer is still known.
-        self.apart();
         self.base.detach_all();
     }
 
-    pub(crate) fn transaction(&self) -> Transaction { Transaction::begin() }
+    pub(crate) fn transaction() -> Transaction { Transaction::begin() }
 }
 
 /// Without Metal nothing can be drawn into one.
