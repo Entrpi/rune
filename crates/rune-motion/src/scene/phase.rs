@@ -69,49 +69,6 @@ pub(super) fn sample_fx_split(a: &Fx, b: &Fx, p_spatial: f32, p_fx: f32, reduced
     }
 }
 
-/// Whether an entrance that has come to `p` has shown nothing of itself yet.
-pub(crate) fn unplayed(p: f32) -> bool { p < 1e-3 }
-
-/// The absent look of an entrance that takes over at presence `p` and effects presence `p_fx`, where
-/// it looks like `cur`: it keeps that, and lands exactly on identity at (1, 1). `ins` is the look of one
-/// that starts from nothing. Mid-fade the fade window (lanes 9..=10) is linear, as the re-solved
-/// opacity lane assumes.
-pub(crate) fn comes_from(cur: &Fx, ins: Fx, p: f32, p_fx: f32) -> Fx {
-    let mut at0 = ins;
-    if p > 0.001 {
-        let q = (1.0 - p).max(1e-3);
-        for k in SPATIAL_LANES { at0[k] = (cur[k] - FX_ID[k] * p) / q; }
-    }
-    if p_fx > 0.001 {
-        let q_fx = (1.0 - p_fx).max(1e-3);
-        for k in EFFECTS_LANES { at0[k] = (cur[k] - FX_ID[k] * p_fx) / q_fx; }
-        (at0[9], at0[10]) = (0.0, 1.0);
-    }
-    at0
-}
-
-/// The looks of an exit to `rem` that takes over at presence `p` and effects presence `p_fx`, where it
-/// looks like `cur`: the absent one, and the one it leaves from. It keeps `cur`, and lands exactly on
-/// `rem` at (0, 0). One that is [`unplayed`] leaves from `cur` at 1.
-pub(crate) fn leaves_from(cur: &Fx, rem: Fx, p: f32, p_fx: f32) -> (Fx, Fx) {
-    let (mut target, mut at1) = (rem, FX_ID);
-    if unplayed(p) {
-        // None of the spatial entrance has played: leave from its insertion pose.
-        for k in SPATIAL_LANES { at1[k] = cur[k]; }
-    } else if p < 0.999 {
-        for k in SPATIAL_LANES { at1[k] = target[k] + (cur[k] - target[k]) / p; }
-    }
-    if unplayed(p_fx) {
-        for k in EFFECTS_LANES { at1[k] = cur[k]; }
-    } else if p_fx < 0.999 {
-        // Mid-fade: keep the current look at `p_fx`, land exactly on the removal effect at 0. Reset the
-        // fade window (lanes 9..=10) to linear as assumed here.
-        (target[9], target[10], at1[9], at1[10]) = (0.0, 1.0, 0.0, 1.0);
-        for k in EFFECTS_LANES { at1[k] = target[k] + (cur[k] - target[k]) / p_fx; }
-    }
-    (target, at1)
-}
-
 #[cfg(test)]
 pub(super) fn sample_fx(a: &Fx, b: &Fx, p: f32, reduced: bool) -> Fx {
     sample_fx_split(a, b, p, p, reduced)
@@ -289,8 +246,27 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
         }
         Event::Revive { p, p_fx, ins, entrance, fx_entrance } => {
             let (old0, old1) = state.looks();
-            let cur = lerp_fx_split(&old0, &old1, p, p_fx);
-            let at0 = comes_from(&cur, fx_of(&ins), p, p_fx);
+            // Keep the current look at (p, p_fx), landing exactly on identity at (1, 1). When
+            // reviving mid-fade, reset the fade window (lanes 9..=10) to linear as the re-solved
+            // opacity lane assumes.
+            let mut at0 = fx_of(&ins);
+            if p > 0.001 || p_fx > 0.001 {
+                let cur = lerp_fx_split(&old0, &old1, p, p_fx);
+                if p > 0.001 {
+                    let q = (1.0 - p).max(1e-3);
+                    for k in SPATIAL_LANES {
+                        at0[k] = (cur[k] - FX_ID[k] * p) / q;
+                    }
+                }
+                if p_fx > 0.001 {
+                    let q_fx = (1.0 - p_fx).max(1e-3);
+                    for k in EFFECTS_LANES {
+                        at0[k] = (cur[k] - FX_ID[k] * p_fx) / q_fx;
+                    }
+                    at0[9] = 0.0;
+                    at0[10] = 1.0;
+                }
+            }
             *generation += 1;
             *state = Entering { at0, at1: FX_ID };
             acts.extend([Act::Dirty, Act::Run { target: 1.0, anim: entrance }]);
@@ -331,14 +307,47 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
             }
             let (old0, old1) = state.looks();
             let cur = lerp_fx_split(&old0, &old1, p, p_fx);
-            let (unplayed, unplayed_fx) = (unplayed(p), unplayed(p_fx));
+            let unplayed = p < 1e-3;
+            let unplayed_fx = p_fx < 1e-3;
             if unplayed_fx && cur[0] < 1.0 / 512.0 {
                 // An entrance that hasn't shown anything yet (a delayed one still waiting) has
                 // no exit to play.
                 acts.push(Act::Unmount);
                 return acts;
             }
-            let (target, at1) = leaves_from(&cur, fx_of(&rem), p, p_fx);
+            let mut target = fx_of(&rem);
+            let mut at1 = FX_ID;
+            if p < 0.999 {
+                if unplayed {
+                    // None of the spatial entrance has played: leave from its insertion pose.
+                    for k in SPATIAL_LANES {
+                        at1[k] = cur[k];
+                    }
+                } else {
+                    let denom = p.max(1e-3);
+                    for k in SPATIAL_LANES {
+                        at1[k] = target[k] + (cur[k] - target[k]) / denom;
+                    }
+                }
+            }
+            if p_fx < 0.999 {
+                if unplayed_fx {
+                    for k in EFFECTS_LANES {
+                        at1[k] = cur[k];
+                    }
+                } else {
+                    // Mid-fade: keep the current look at p_fx, land exactly on the removal effect
+                    // at 0. Reset the fade window (lanes 9..=10) to linear as assumed here.
+                    target[9] = 0.0;
+                    target[10] = 1.0;
+                    at1[9] = 0.0;
+                    at1[10] = 1.0;
+                    let denom = p_fx.max(1e-3);
+                    for k in EFFECTS_LANES {
+                        at1[k] = target[k] + (cur[k] - target[k]) / denom;
+                    }
+                }
+            }
             *generation += 1;
             *state = Exiting { at0: target, at1 };
             if rem.scale != 1.0 {

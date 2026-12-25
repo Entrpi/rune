@@ -115,3 +115,25 @@ fn a_scene_that_does_not_follow_keeps_its_own_way() {
     assert!(!s.follow(N, Mover::Presence, &path, 0.0));
     assert_eq!(s.path(N, Mover::Presence, 0.0).unwrap(), own);
 }
+
+#[test]
+fn what_is_sent_back_and_forth_with_hardly_anything_of_it_to_be_seen_stays_on_its_way() {
+    for way in [Transition::offset(0.0, 180.0), Transition::scale(0.96), Transition::move_edge(Edge::Bottom)] { for first in [0.25, 0.45, 0.6] {
+        let s = scene(way);
+        let entrance = s.path(N, Mover::Presence, 0.0).unwrap();
+        // It goes out, and when little or next to nothing of it is left, in, out and in again.
+        let mut path = entrance.goes(false, entrance.end() + 1.0);
+        let mut at = path.start() + first;
+        for (k, there) in [true, false, true, false, true].into_iter().enumerate() {
+            let next = path.goes(there, at);
+            let (a, b) = (path.pose(at), next.pose(at));
+            assert!(a.close(&b), "{first}, turn {k}: from {a:?} to {b:?}");
+            // Never beyond where it is absent, nor far past where it rests.
+            let far = |p: &Pose| p.offset.y > entrance.pose(entrance.start()).offset.y * 1.02 + 0.5 || p.offset.y < -20.0 || !(0.9..1.05).contains(&p.scale);
+            if let Some(p) = next.poses(at).find(far) { panic!("{first}, turn {k} at {at}: goes by {p:?}"); }
+            path = next;
+            at += 0.012;
+        }
+        assert!(path.rest().close(&Pose::REST), "{first}: {:?}", path.rest());
+    } }
+}
