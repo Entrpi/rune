@@ -13,7 +13,7 @@ use rune_runtime::runtime::{AnimSource, RuntimeCore};
 
 use super::helpers::{PaintHelpersCoreExt, SameBandSubtree};
 use super::keep::cycle::dot_cycle::instance_overlaps_rect;
-use crate::render::MAX_SPATIAL_NODES;
+use crate::render::{Kind, MAX_SPATIAL_NODES};
 
 /// Motion that changes how something looks where it is, so it doesn't have to keep step with a group
 /// that moves: while the app is busy it holds, as it does without one.
@@ -172,7 +172,7 @@ fn picture(rt: &RuntimeCore, id: NodeId, by: Mover, shown: Option<&Path>, now: f
     if through[0] < pop[0] || through[1] < pop[1] || through[2] > pop[2] || through[3] > pop[3] { return Err(Home::Unpainted); }
     let crop = [drawn[0].max(through[0].floor() as i32), drawn[1].max(through[1].floor() as i32), drawn[2].min(through[2].ceil() as i32), drawn[3].min(through[3].ceil() as i32)];
     // Nothing of it to be seen from here on: not worth a trip, but no reason to come back from one.
-    if crop[2] <= crop[0] || crop[3] <= crop[1] { return if shown.is_some() { Ok(Picture { sid, crop: [0; 4], clip, content, anchor, veil: None }) } else { Err(Home::Kind) }; }
+    if crop[2] <= crop[0] || crop[3] <= crop[1] { return if shown.is_some() { Ok(Picture { sid, crop: [0; 4], clip, content, anchor, plain: None, veil: None }) } else { Err(Home::Kind) }; }
 
     // Where that is seen in the window, over the whole way.
     let ((x0, x1), (y0, y1)) = (there(0, crop[0] as f32, crop[2] as f32), there(1, crop[1] as f32, crop[3] as f32));
@@ -189,5 +189,23 @@ fn picture(rt: &RuntimeCore, id: NodeId, by: Mover, shown: Option<&Path>, now: f
     // The system draws these over the window at places of their own.
     let hosted = |r: [f32; 4]| meets([r[0], r[1], r[0] + r[2], r[1] + r[3]]);
     if rt.paint.host_dot_cycles().iter().any(|d| hosted(d.rect)) || rt.paint.host_carets().iter().any(|c| hosted(c.rect)) || !rt.native_views().is_empty() { return Err(Home::Kind); }
-    Ok(Picture { sid, crop, clip, content, anchor, veil: None })
+    let still = by == Mover::Presence && poses.iter().all(|p| p.offset == Vec2::ZERO && p.scale == 1.0);
+    let plain = if still { plain(rt, sid, crop) } else { None };
+    Ok(Picture { sid, crop, clip, content, anchor, plain, veil: None })
+}
+
+/// The part of `crop` that a scope fills with one colour, if it draws nothing else: a shade.
+fn plain(rt: &RuntimeCore, sid: u16, crop: [i32; 4]) -> Option<[i32; 4]> {
+    let mut all = rt.paint.spatial.draw_chunks().iter().filter(|c| c.spatial_id == sid).flat_map(|c| &rt.instances[c.range.clone()]);
+    let (Some(q), None) = (all.next(), all.next()) else { return None };
+    let whole = |k: usize, most: bool| {
+        let (a, b) = (q.rect[k], q.clip[k]);
+        let v = if most { a.min(b) } else { a.max(b) };
+        (v == v.round()).then_some(v)
+    };
+    let area = [whole(0, false)?, whole(1, false)?, whole(2, true)?, whole(3, true)?];
+    if q.kind() != Some(Kind::Rect) || q.params[0] != 0.0 || q.params[2] != 0.0 || q.radii != [0.0; 4] || q.fade != [0; 4] { return None; }
+    let area = [(area[0] as i32).max(crop[0]), (area[1] as i32).max(crop[1]), (area[2] as i32).min(crop[2]), (area[3] as i32).min(crop[3])];
+    // Too small to be worth it.
+    (area[2] - area[0] >= 64 && area[3] - area[1] >= 64).then_some(area)
 }

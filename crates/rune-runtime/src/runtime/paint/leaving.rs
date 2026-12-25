@@ -18,6 +18,8 @@ pub struct Picture {
     pub content: u64,
     /// What it is scaled about, in the window's pixels at offset zero.
     pub anchor: [f32; 2],
+    /// It only fades, and this part of it is all there is to see, in one colour: a bit of it will do.
+    pub plain: Option<[i32; 4]>,
     /// The [veil](Shows::Veil) it is under.
     pub veil: Option<NodeId>,
 }

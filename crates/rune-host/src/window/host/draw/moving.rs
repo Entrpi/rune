@@ -54,6 +54,8 @@ fn media(at: Instant) -> f64 {
 
 /// The most that the groups may cover together, in windows: each pixel of it is four bytes.
 const MOST_COVERED: f64 = 2.5;
+/// So many pixels of what has one colour are enough, each way.
+const PLAIN: i32 = 4;
 /// How long after the step the layers of a frame are handed over, or so: a movement is that much further
 /// on when it is first seen if it takes longer.
 const WORK: f64 = 0.003;
@@ -218,7 +220,7 @@ impl WindowFrame<'_> {
         let found = moving(rt, &away, due);
         g.pictures = found.groups.iter().filter_map(|(id, _, shows)| shows.ok().map(|shows| (*id, shows))).collect();
         let too_long = |id: NodeId, by: Mover| rt.scene.path(id, by, 0.0).is_ok_and(|p| p.end() - rt.scene.store().now() > LONGEST);
-        let area = |p: &Picture| f64::from(p.crop[2] - p.crop[0]) * f64::from(p.crop[3] - p.crop[1]);
+        let area = |p: &Picture| if p.plain.is_some() { 0.0 } else { f64::from(p.crop[2] - p.crop[0]) * f64::from(p.crop[3] - p.crop[1]) };
         let covers: f64 = g.pictures.iter().map(|(_, shows)| if let Shows::Picture(p) = shows { area(p) } else { 0.0 }).sum();
         let may = found.groups.iter().try_for_each(|(id, by, shows)| match shows {
             Err(why) => Err(*why),
@@ -290,9 +292,15 @@ impl Host {
         if g.away.hands_over() && !g.away.is_away() {
             let ok = g.pictures.iter().all(|(id, shows)| {
                 let Shows::Picture(p) = shows else { return true };
-                // A clear pixel around it, for a soft edge between pixels.
-                let crop = [p.crop[0] - 1, p.crop[1] - 1, p.crop[2] + 1, p.crop[3] + 1];
-                g.layers.draw(gpu, renderer, encoder, (*id, p.veil), p.sid, Place { crop, clip: p.clip, scale, anchor: p.anchor })
+                let (crop, shown) = if let Some(area) = p.plain {
+                    // Any bit of it is as good as all.
+                    ([area[0], area[1], area[0] + PLAIN, area[1] + PLAIN], area)
+                } else {
+                    // A clear pixel around it, for a soft edge between pixels.
+                    let crop = [p.crop[0] - 1, p.crop[1] - 1, p.crop[2] + 1, p.crop[3] + 1];
+                    (crop, crop)
+                };
+                g.layers.draw(gpu, renderer, encoder, (*id, p.veil), p.sid, crop, Place { shown, clip: p.clip, scale, anchor: p.anchor })
             }) && g.layers.make_patch(gpu, renderer, (l.config.width, l.config.height), f64::from(scale));
             let effects = g.away.step(Event::Ready(ok));
             g.act(effects);

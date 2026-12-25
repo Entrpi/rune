@@ -345,6 +345,13 @@ fn what_comes_and_goes_is_painted_as_it_rests_and_stays_so_on_its_way() {
             assert!(!pose.close(&Pose::REST) && pose.opacity > 0.05, "{what}: still on its way: {pose:?}");
         }
         let (window, own) = drawn(&mut rt, &gpu, scale, &now);
+        // The shade is one colour, and nothing else is.
+        for (k, (p, own)) in now.iter().zip(&own).enumerate() {
+            assert_eq!(p.plain.is_some(), way == "sheet" && k == 0, "{what}: {p:?}");
+            let Some(area) = p.plain else { continue };
+            assert_eq!(area, [0, 0, (SIZE.0 * scale) as i32, (SIZE.1 * scale) as i32]);
+            assert!(own.chunks(4).all(|px| px == &own[..4]), "{what}: not one colour");
+        }
         // The window doesn't have them.
         let (empty, _) = drawn(&mut new(way, scale), &gpu, scale, &[]);
         assert!(window.iter().zip(&empty).all(|(a, b)| a.abs_diff(*b) <= 1), "{what}: the window has something of them");

@@ -57,8 +57,8 @@ impl Drop for Raw {
 /// A group's picture, and where it belongs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Place {
-    /// The part drawn, in the window's pixels at offset zero.
-    pub crop: [i32; 4],
+    /// The part its picture covers, in the window's pixels at offset zero.
+    pub shown: [i32; 4],
     /// The part of the window it is seen in, in pixels.
     pub clip: [f32; 4],
     pub scale: f32,
@@ -134,16 +134,16 @@ impl GroupLayers {
         }
     }
 
-    /// Draws scope `sid` of the prepared frame, that of `id` under a veil, into a surface of its own, ahead
-    /// of the frame, and has its layers ready. So nothing can fail once the window has left it out.
+    /// Draws `crop` of scope `sid` of the prepared frame, that of `id` under a veil, into a surface of its
+    /// own, ahead of the frame, and has its layers ready. So nothing can fail once the window has left it out.
     pub(crate) fn draw(
-        &mut self, gpu: &crate::render::Gpu, renderer: &crate::render::Renderer, encoder: &mut rune_gpu::CommandEncoder, (id, veil): (NodeId, Option<NodeId>), sid: u16, place: Place,
+        &mut self, gpu: &crate::render::Gpu, renderer: &crate::render::Renderer, encoder: &mut rune_gpu::CommandEncoder, (id, veil): (NodeId, Option<NodeId>), sid: u16, crop: [i32; 4], place: Place,
     ) -> bool {
-        let size = ((place.crop[2] - place.crop[0]).max(0) as u32, (place.crop[3] - place.crop[1]).max(0) as u32);
+        let size = ((crop[2] - crop[0]).max(0) as u32, (crop[3] - crop[1]).max(0) as u32);
         if self.base.root_layer.is_none() || size.0 == 0 || size.1 == 0 { return false; }
         let Some(surface) = self.make(gpu, size, renderer.core.format()) else { return false };
         let view = surface.texture.create_view(&rune_gpu::TextureViewDescriptor::default());
-        if !renderer.core.draw_group(&gpu.device, encoder, &view, sid, place.crop) { return false; }
+        if !renderer.core.draw_group(&gpu.device, encoder, &view, sid, crop) { return false; }
         let s = f64::from(place.scale);
         let Some(host) = self.host(s) else { return false };
         // SAFETY: new layers of our own on the main thread, in none that is on the screen. An `IOSurface`
@@ -156,7 +156,7 @@ impl GroupLayers {
             let (): () = msg_send![&*clip, setMasksToBounds: YES];
             let (): () = msg_send![&*clip, setFrame: window];
             let (): () = msg_send![&*clip, setBounds: window];
-            let c = place.crop.map(|v| f64::from(v) / s);
+            let c = place.shown.map(|v| f64::from(v) / s);
             let (): () = msg_send![&*layer, setAnchorPoint: CGPoint { x: 0.0, y: 0.0 }];
             let (): () = msg_send![&*layer, setBounds: cg_rect([0.0, 0.0, c[2] - c[0], c[3] - c[1]])];
             let (): () = msg_send![&*layer, setContents: surface.raw.0];
@@ -392,7 +392,7 @@ impl Shown {
     /// Has the layer go along its path.
     fn play(&self) {
         let place = &self.group.place;
-        let (c, about) = (place.crop.map(|v| f64::from(v) / f64::from(place.scale)), place.anchor.map(|v| f64::from(v) / f64::from(place.scale)));
+        let (c, about) = (place.shown.map(|v| f64::from(v) / f64::from(place.scale)), place.anchor.map(|v| f64::from(v) / f64::from(place.scale)));
         // Where its upper left corner is, how much of it shows, and how large it is.
         let all = sample(&self.path, |p| {
             let k = f64::from(p.scale);
