@@ -142,9 +142,10 @@ pub(super) fn try_open(
     let id = rt.tree.node(i).id;
     if let Some(taken) = rt.paint.leaving.takes(id).filter(|t| t.by == Mover::Presence) {
         let now = moved(&rt.scene, id, true);
-        // Its own fade and size, or one around it, would be in the picture.
+        // Its own fade and size, or one around it, would be in the picture, and its own offset wouldn't.
         let store = rt.scene.store();
-        let plain = store.get(id, prop::OPACITY).unwrap_or(rt.scene.base_opacity(id)) >= 1.0 && store.get(id, prop::SCALE).unwrap_or(1.0) == 1.0 && !store.is_animating(id, prop::OFFSET);
+        let plain = store.get(id, prop::OPACITY).unwrap_or(rt.scene.base_opacity(id)) >= 1.0 && store.get(id, prop::SCALE).unwrap_or(1.0) == 1.0
+            && get_offset_or_zero(&rt.scene, id) == Vec2::ZERO && !store.is_animating(id, prop::OFFSET);
         let was = *p;
         (p.opacity, p.phase) = (1.0, Phase::Present);
         p.transform = Transform { scale: Vec2::new(1.0, 1.0), ..p.transform };

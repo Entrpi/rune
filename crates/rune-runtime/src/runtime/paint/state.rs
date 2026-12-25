@@ -36,6 +36,9 @@ use super::*;
     #[doc(hidden)] pub offered: bool,
     /// Those that couldn't be drawn by themselves when it came to it.
     #[doc(hidden)] pub refused: Vec<rune_motion::NodeId>,
+    /// Those that were painted to go and then couldn't. While they are there they aren't tried again, for
+    /// that takes a second paint.
+    #[doc(hidden)] pub unfit: Vec<rune_motion::NodeId>,
     /// Those that are away, and what moves each.
     #[doc(hidden)] pub away: Vec<(rune_motion::NodeId, rune_motion::Mover)>,
     /// Those that this frame paints to be shown by themselves: the ones away, or if there are none, ones

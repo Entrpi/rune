@@ -6,9 +6,9 @@
 //! and a press finds it where it was.
 //!
 //! The group moves by its own offset, or comes in and goes out. Then its place says how far it has come:
-//! at 0 it is there, at [`ABSENT`] it is not. In half of the runs a second group goes with it, less far,
-//! slower and by the other way of moving, as a dialog comes with a shade behind it. What is checked is
-//! checked for each.
+//! at 0 it is there, at [`ABSENT`] it is not. In most runs a second group goes with it, less far and
+//! slower: by the other way of moving, or fading where it is, as a dialog comes with a shade behind it.
+//! Then its place says how faint it is. What is checked is checked for each.
 //!
 //! Pictures and layers don't get to the screen together. On a Mac, what changes about a layer is seen
 //! with the next refresh, and a window's picture handed over at the same moment one refresh later,
@@ -36,7 +36,7 @@ const THROW: f32 = 1500.0;
 const AHEAD: f64 = 1000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Act { Nothing, To(f32), Throw(f32), Put(f32), Tween(f32), OtherMoves, MateTo(f32), /** Something turns in place from now on, which holds while the app does: it never rests. */ Spins }
+enum Act { Nothing, To(f32), Throw(f32), Put(f32), Tween(f32), OtherMoves, MateTo(f32), /** What comes and goes is taken away at once, with no way out. */ Gone, /** Something turns in place from now on, which holds while the app does: it never rests. */ Spins }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fault { No, NoSurface, NotPresented, Lost, Late, GiveBack, Drop, Covered }
 #[derive(Clone, Copy, Debug)]
@@ -59,12 +59,10 @@ enum Layer { Gone, Runs { on: Played } }
 #[derive(Clone, Copy, Debug)]
 enum Cover { Bare, Under(Has), Over(Has, f64) }
 
-fn y(on: &Played, at: f64) -> f32 { on.pose(at).offset.y }
-
 /// Where a picture of the window has each group, if it does, and how fast it moves it, a refresh.
 type Has = [Option<(f32, f32)>; 2];
 
-struct Group { id: NodeId, by: Mover, spring: Spring, absent: f32, /** Where the app last sent it. */ goal: f32 }
+struct Group { id: NodeId, by: Mover, fades: bool, spring: Spring, absent: f32, /** Where the app last sent it. */ goal: f32 }
 
 struct World {
     scene: Scene,
@@ -95,6 +93,8 @@ struct World {
     lag: i64,
     /// By how much of a refresh even a quick frame is late.
     after: f64,
+    /// The app itself put something somewhere while a patch hid it, which is seen when that goes.
+    hid: bool,
     /// Since when they have to come home.
     asked: Option<f64>,
     /// The first refresh with a picture of the window that the patch waits for.
@@ -103,30 +103,40 @@ struct World {
 
 impl Group {
     fn spec(&self) -> NodeSpec {
-        NodeSpec::new(Rect::new(0.0, 0.0, 100.0, 100.0)).transition(Transition::offset(0.0, self.absent).springs(SpringPair::new(self.spring, self.spring)))
+        let way = if self.fades { Transition::opacity() } else { Transition::offset(0.0, self.absent) };
+        NodeSpec::new(Rect::new(0.0, 0.0, 100.0, 100.0)).transition(way.springs(SpringPair::new(self.spring, self.spring)))
+    }
+
+    /// How far from its place it is, or how faint.
+    fn way(&self, pose: Pose) -> f32 { if self.fades { (1.0 - pose.opacity) * self.absent } else { pose.offset.y } }
+
+    /// How much of that way it goes a second at `at`.
+    fn speed(&self, path: &Path, at: f64) -> f32 {
+        // Not every fade goes at the pace of its spring.
+        if self.fades { (self.way(path.pose(at + 1e-4)) - self.way(path.pose(at - 1e-4))).abs() / 2e-4 } else { path.speed(at) }
     }
 }
 
 impl World {
     fn new((lag, after): Screen, (by, mate): Cast) -> Self {
         let mut scene = Scene::new();
-        let mut groups = vec![Group { id: G, by, spring: SPRING, absent: ABSENT, goal: 0.0 }];
-        if mate {
-            let other = if by == Mover::Offset { Mover::Presence } else { Mover::Offset };
-            groups.push(Group { id: MATE, by: other, spring: SLOWER, absent: ABSENT * LESS, goal: 0.0 });
+        let mut groups = vec![Group { id: G, by, fades: false, spring: SPRING, absent: ABSENT, goal: 0.0 }];
+        if mate != Mate::No {
+            let other = if by == Mover::Offset || mate == Mate::Fades { Mover::Presence } else { Mover::Offset };
+            groups.push(Group { id: MATE, by: other, fades: mate == Mate::Fades, spring: SLOWER, absent: ABSENT * LESS, goal: 0.0 });
         }
         for g in &groups { scene.insert(g.id, g.spec(), Mount::Initial); }
         scene.insert(OTHER, groups[0].spec(), Mount::Initial);
         for id in groups.iter().map(|g| g.id).chain([OTHER]) { scene.store_mut().set(id, prop::OFFSET, Vec2::ZERO); }
         scene.frame_at(0.0);
         let at_rest = groups.iter().map(|_| Some((0.0, 0.0))).chain([None]).take(2).collect::<Vec<_>>();
-        Self { scene, groups, away: Away::default(), k: 1, last: 0.0, running: false, spins: false, windows: vec![(0, [at_rest[0], at_rest[1]])], layers: vec![(0, [Layer::Gone; 2])], patches: vec![(0, Cover::Bare)], hidden: Vec::new(), excused: Vec::new(), turned: Vec::new(), thrown: Vec::new(), lifts: 0, stays: 0, lag, after, asked: None, back: None }
+        Self { scene, groups, away: Away::default(), k: 1, last: 0.0, running: false, spins: false, windows: vec![(0, [at_rest[0], at_rest[1]])], layers: vec![(0, [Layer::Gone; 2])], patches: vec![(0, Cover::Bare)], hidden: Vec::new(), excused: Vec::new(), turned: Vec::new(), thrown: Vec::new(), lifts: 0, stays: 0, lag, after, hid: false, asked: None, back: None }
     }
 
     /// Where the app has a group.
     fn place(&self, g: &Group) -> f32 {
         if g.by == Mover::Presence && !self.scene.contains(g.id) { return g.absent; }
-        self.scene.pose(g.id, g.by).map_or(0.0, |p| p.offset.y)
+        self.scene.pose(g.id, g.by).map_or(0.0, |p| g.way(p))
     }
 
     fn moves(&self, id: NodeId, by: Mover) -> bool { self.scene.path(id, by, 0.0) != Err(rune_motion::NoPath::Still) }
@@ -137,7 +147,7 @@ impl World {
         for (g, has) in self.groups.iter().zip(&mut has) {
             if !all && self.left_out(g.id) { continue; }
             let speed = match self.scene.path(g.id, g.by, 0.0) {
-                Ok(path) => path.speed(self.scene.store().now()),
+                Ok(path) => g.speed(&path, self.scene.store().now()),
                 Err(_) if g.by == Mover::Offset => self.scene.store().velocity(g.id, prop::OFFSET).map_or(0.0, |v| v.y.abs()),
                 Err(_) => 0.0,
             };
@@ -160,6 +170,7 @@ impl World {
                 self.scene.store_mut().animate(OTHER, prop::OFFSET, to(if there { 0.0 } else { 50.0 }), SPRING);
             }
             Act::To(v) => for i in 0..self.groups.len() { self.send(i, act, v); },
+            Act::Gone => for g in self.groups.iter_mut().filter(|g| g.by == Mover::Presence) { self.scene.unmount(g.id); g.goal = g.absent; },
             Act::MateTo(v) => if self.groups.len() > 1 { self.send(1, act, v); },
             Act::Throw(v) | Act::Put(v) | Act::Tween(v) => self.send(0, act, v),
         }
@@ -260,7 +271,7 @@ impl World {
         // The refresh it does so in proves nothing.
         // So does one whose last picture before it goes never got to the screen.
         for (i, g) in self.groups.iter().enumerate() {
-            let starts = prepares.iter().flat_map(|legs| legs.iter()).find(|leg| leg.id == g.id).map(|leg| leg.path.pose(leg.path.start()).offset.y);
+            let starts = prepares.iter().flat_map(|legs| legs.iter()).find(|leg| leg.id == g.id).map(|leg| g.way(leg.path.pose(leg.path.start())));
             if let (Some(a), Some((b, _))) = (has[i].map(|h| h.0).or(starts), self.windows.last().unwrap().1[i]) && (a - b).abs() > 0.6 { self.excused.push((on, there + 1)); }
         }
         if forced && ok { self.excused.push((on, there + 1)); }
@@ -274,7 +285,11 @@ impl World {
         // As the host does.
         if self.away.changes() { let e = self.away.step(Event::Presented(ok)); self.effects(e, on, has); }
         self.away.after_present(&mut self.scene);
-        if matches!(t.act, Act::Put(_) | Act::Tween(_)) { self.excused.push((self.k, on + 3 + self.lag)); }
+        // A patch keeps what it shows of anything but its groups until the window's own picture is there,
+        // which is only looked at between two frames.
+        if self.hid && let Some((r, _)) = self.patches.last().filter(|(r, _)| *r > self.k) { self.excused.push((*r, r + 1 + self.lag)); self.hid = false; }
+        if matches!(t.act, Act::Put(_) | Act::Tween(_) | Act::Gone) {
+            self.hid = self.away.patched(); self.excused.push((self.k, on + 3 + self.lag)); }
         if matches!(t.act, Act::Throw(_)) { self.thrown.push((self.k, on + 3)); }
         if matches!(t.act, Act::To(_) | Act::MateTo(_)) { self.turned.push(on..=on + 1); }
         // Rune starts what a late frame started when it shows, not when it was due. An away group's
@@ -321,9 +336,9 @@ impl World {
                 (Some((y, speed)), layer) if !over || matches!(layer, Layer::Gone) => Ok((y, speed * (1.0 + self.after) as f32 + 0.6, false)),
                 (None, Layer::Runs { on }) if over => {
                     // At a turn both ways count: one of them moves it up to the turn, the other after it.
-                    let speed = (0..=32).map(|i| s - P + f64::from(i) * P / 16.0).map(|t| on.on(t).speed(t)).fold(0.0, f32::max);
+                    let speed = (0..=32).map(|i| s - P + f64::from(i) * P / 16.0).map(|t| g.speed(on.on(t), t)).fold(0.0, f32::max);
                     // Frames that are all a little late have it go a little further between two of them.
-                    Ok((y(&on, s), speed * (P * (1.0 + self.after)) as f32 + 0.6, true))
+                    Ok((g.way(on.pose(s)), speed * (P * (1.0 + self.after)) as f32 + 0.6, true))
                 }
                 _ if among(&self.hidden, r) => Ok((was_at.get(), 0.0, false)),
                 (Some(_), _) => Err(format!("refresh {r}: shown twice")),
@@ -348,7 +363,7 @@ impl World {
                 // What isn't among those that were away is as painted.
                 let painted = seen != Seen::Unknown && at.is_none();
                 match at {
-                    Some(at) if (at.offset.y - now.0).abs() <= now.1 + look(r + 1).map_or(0.0, |n| n.1) + 0.6 => {}
+                    Some(at) if (g.way(at) - now.0).abs() <= now.1 + look(r + 1).map_or(0.0, |n| n.1) + 0.6 => {}
                     // The app has painted it there itself, in a picture that is a refresh late.
                     None if painted && picture(r + 1).0.is_some_and(|(at, _)| (at - now.0).abs() <= now.1 + 0.6 + turn(r).max(turn(r + 1))) => {}
                     _ => return Err(format!("input at refresh {r}: the screen has {:.2}, input finds {seen:?}", now.0)),
@@ -383,16 +398,19 @@ impl World {
 type Screen = (i64, f64);
 /// The last is what a Mac does.
 const SCREENS: [Screen; 3] = [(0, 0.0), (1, 0.25), (1, 0.0)];
-/// What moves the group, and whether another goes with it.
-type Cast = (Mover, bool);
-const CASTS: [Cast; 4] = [(Mover::Presence, true), (Mover::Offset, true), (Mover::Presence, false), ALONE];
-const ALONE: Cast = (Mover::Offset, false);
+/// Who goes with the group: one that is moved the other way, or one that fades.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mate { No, Other, Fades }
+/// What moves the group, and who goes with it.
+type Cast = (Mover, Mate);
+const CASTS: [Cast; 5] = [(Mover::Presence, Mate::Fades), (Mover::Presence, Mate::Other), (Mover::Offset, Mate::Other), (Mover::Presence, Mate::No), ALONE];
+const ALONE: Cast = (Mover::Offset, Mate::No);
 
 fn must(turns: &[Turn]) -> World {
     let on = |screen, cast| World::run(turns, screen, cast).unwrap_or_else(|e| panic!("{e}, {cast:?} on {screen:?}: {}", told(turns)));
     // Two together only on a Mac's: [`fails`] has them on all.
-    for cast in &CASTS[..2] { on(SCREENS[2], *cast); }
-    for screen in SCREENS { on(screen, CASTS[2]); }
+    for cast in &CASTS[..3] { on(SCREENS[2], *cast); }
+    for screen in SCREENS { on(screen, CASTS[3]); }
     SCREENS.map(|screen| on(screen, ALONE)).into_iter().next_back().unwrap()
 }
 
@@ -403,7 +421,7 @@ fn turns() -> Vec<Turn> {
         for slow in [0.0, 1.3, 18.4, 40.0] { all.push(turn(act, slow, Fault::No)); all.push(Turn { between: true, ..turn(act, slow, Fault::No) }); }
         for fault in [Fault::NoSurface, Fault::NotPresented, Fault::Lost, Fault::Late, Fault::Covered] { all.push(turn(act, 0.0, fault)); all.push(turn(act, 18.4, fault)); }
     }
-    for act in [Act::Throw(0.0), Act::Put(33.0), Act::Tween(90.0), Act::OtherMoves] { all.push(turn(act, 0.0, Fault::No)); all.push(turn(act, 18.4, Fault::No)); }
+    for act in [Act::Throw(0.0), Act::Put(33.0), Act::Tween(90.0), Act::OtherMoves, Act::Gone] { all.push(turn(act, 0.0, Fault::No)); all.push(turn(act, 18.4, Fault::No)); }
     for act in [Act::MateTo(180.0), Act::MateTo(-60.0)] { all.push(turn(act, 0.0, Fault::No)); all.push(turn(act, 18.4, Fault::No)); }
     all.push(turn(Act::OtherMoves, 0.0, Fault::Late));
     all.push(turn(Act::Spins, 0.0, Fault::No));
@@ -465,7 +483,7 @@ fn long_mixed_up_runs_keep_the_laws() { long_runs(250, 0x2545_f491_4f6c_dd1d); }
 #[ignore = "a search, not a gate: about a minute"]
 fn every_order_of_three_turns_keeps_the_laws() {
     let all = turns();
-    for a in &all { for b in &all { for c in &all { for screen in SCREENS { for cast in &CASTS[2..] {
+    for a in &all { for b in &all { for c in &all { for screen in SCREENS { for cast in &CASTS[3..] {
         World::run(&[*a, *b, *c], screen, *cast).unwrap_or_else(|e| panic!("{e}, {cast:?} on {screen:?}: {}", told(&[*a, *b, *c])));
     } } } } }
 }
@@ -584,7 +602,7 @@ fn a_turn_whose_frame_was_dropped_is_made_with_the_next() {
 #[test]
 fn two_that_are_away_are_both_found_where_they_are_and_turn_at_once() {
     for by in [Mover::Offset, Mover::Presence] {
-        let mut w = World::new((1, 0.0), (by, true));
+        let mut w = World::new((1, 0.0), (by, Mate::Other));
         for t in [QUIET, turn(Act::To(180.0), 0.0, Fault::No), QUIET, QUIET] { w.frame(t); }
         let Seen::At(all) = w.away.seen(AHEAD + 5.5 * P) else { panic!("away") };
         assert_eq!(all.iter().map(|a| a.0).collect::<Vec<_>>(), [G, MATE], "{by:?}");
@@ -597,7 +615,7 @@ fn two_that_are_away_are_both_found_where_they_are_and_turn_at_once() {
 #[test]
 fn what_the_window_moves_when_another_comes_home_stays_with_it() {
     // One goes, the other starts later and stays home. Then the first is put somewhere, so it comes home.
-    let cast = (Mover::Offset, true);
+    let cast = (Mover::Offset, Mate::Other);
     let w = World::run(&[turn(Act::Throw(180.0), 0.0, Fault::No), QUIET, turn(Act::MateTo(180.0), 0.0, Fault::No), turn(Act::Put(33.0), 0.0, Fault::No)], (1, 0.0), cast).unwrap();
     assert_eq!(w.lifts, 1);
 }
@@ -614,31 +632,86 @@ fn what_a_press_starts_after_a_pause_starts_when_it_is_first_seen() {
 #[test]
 fn two_that_start_together_go_together_and_the_first_there_waits_for_the_other() {
     for by in [Mover::Offset, Mover::Presence] {
-        let mut w = World::new((1, 0.0), (by, true));
+        let mut w = World::new((1, 0.0), (by, Mate::Other));
+        // One of them comes in: what goes out is over once nobody can see it.
         w.frame(turn(Act::To(180.0), 0.0, Fault::No));
+        for _ in 0..120 { w.frame(QUIET); }
+        w.frame(turn(Act::To(0.0), 0.0, Fault::No));
         while w.moves(G, by) { w.frame(QUIET); }
         for _ in 0..5 { w.frame(QUIET); assert!(w.away.is_away() && !w.moves(G, by), "it waits, and stands still in the store too"); }
-        let w = World::run(&[turn(Act::To(180.0), 0.0, Fault::No)], (1, 0.0), (by, true)).unwrap();
-        assert_eq!((w.lifts, w.layers.len()), (1, 3), "there and back once, {by:?}");
-        let [Layer::Runs { on: quick }, Layer::Runs { on: slow }] = w.layers[1].1 else { panic!("both go") };
+        let w = World::run(&[&[turn(Act::To(180.0), 0.0, Fault::No)][..], &[QUIET; 120], &[turn(Act::To(0.0), 0.0, Fault::No)]].concat(), (1, 0.0), (by, Mate::Other)).unwrap();
+        assert_eq!((w.lifts, w.layers.len()), (2, 5), "there and back twice, {by:?}");
+        let [Layer::Runs { on: quick }, Layer::Runs { on: slow }] = w.layers[3].1 else { panic!("both go") };
         assert!(slow.path().end() > quick.path().end() + 5.0 * P);
-        assert!(AHEAD + w.layers[2].0 as f64 * P >= slow.path().end(), "none comes home before both are there");
+        assert!(AHEAD + w.layers[4].0 as f64 * P >= slow.path().end(), "none comes home before both are there");
     }
 }
 
 #[test]
 fn one_that_is_there_already_can_be_sent_on_while_it_waits() {
     // By then the quick one is there and the slow one isn't.
-    let w = World::run(&[&[turn(Act::To(180.0), 0.0, Fault::No)][..], &[QUIET; 62], &[turn(Act::Throw(0.0), 0.0, Fault::No)]].concat(), (1, 0.0), (Mover::Offset, true)).unwrap();
-    let Layer::Runs { on: Played { before: Some((at, before)), .. } } = w.layers[2].1[0] else { panic!("no turn") };
+    let run = [&[turn(Act::To(180.0), 0.0, Fault::No)][..], &[QUIET; 120], &[turn(Act::To(0.0), 0.0, Fault::No)], &[QUIET; 62], &[turn(Act::Throw(180.0), 0.0, Fault::No)]].concat();
+    let w = World::run(&run, (1, 0.0), (Mover::Offset, Mate::Other)).unwrap();
+    let Layer::Runs { on: Played { before: Some((at, before)), .. } } = w.layers[4].1[0] else { panic!("no turn") };
     assert!(before.end() < at, "it was there: {} and {at}", before.end());
-    assert_eq!(w.lifts, 1);
+    assert_eq!(w.lifts, 2);
 }
 
 #[test]
 fn one_that_starts_while_another_is_away_brings_that_home() {
-    let w = World::run(&[turn(Act::MateTo(180.0), 0.0, Fault::No), QUIET, QUIET, turn(Act::Throw(180.0), 0.0, Fault::No)], (1, 0.0), (Mover::Offset, true)).unwrap();
+    let w = World::run(&[turn(Act::MateTo(180.0), 0.0, Fault::No), QUIET, QUIET, turn(Act::Throw(180.0), 0.0, Fault::No)], (1, 0.0), (Mover::Offset, Mate::Other)).unwrap();
     assert_eq!((w.lifts, w.stays, w.layers.len()), (1, 1, 3));
     let Layer::Runs { on } = w.layers[1].1[1] else { panic!() };
     assert!(AHEAD + (w.layers[2].0 as f64) * P < on.path().end(), "home before its end");
+}
+
+#[test]
+fn a_still_frame_that_may_not_go_leaves_the_next_movement_free_to() {
+    let mut w = World::new((1, 0.0), ALONE);
+    w.frame(QUIET);
+    // Nothing moves, and the window can't take part in this frame.
+    w.frame(turn(Act::Nothing, 0.0, Fault::Covered));
+    assert_eq!(w.stays, 0, "nothing moved, so nothing stayed");
+    w.frame(turn(Act::To(180.0), 0.0, Fault::No));
+    assert_eq!(w.lifts, 1, "the first movement after it goes away");
+}
+
+#[test]
+fn what_has_gone_out_is_home_when_the_app_has_it_gone() {
+    for cast in [(Mover::Presence, Mate::No), (Mover::Presence, Mate::Fades)] {
+        let mut w = World::new((1, 0.0), cast);
+        w.frame(turn(Act::To(180.0), 0.0, Fault::No));
+        while w.groups.iter().any(|g| w.scene.contains(g.id)) { assert!(w.away.is_away(), "{cast:?}: on its way"); w.frame(QUIET); }
+        assert!(!w.away.is_away(), "{cast:?}: nobody sees the rest of the way");
+        // So that what comes next can go at once.
+        w.frame(turn(Act::To(0.0), 0.0, Fault::No));
+        assert_eq!(w.lifts, 2, "{cast:?}");
+        w.check().unwrap();
+    }
+}
+
+#[test]
+fn what_is_sent_back_before_the_app_has_it_move_is_seen_to_go_back() {
+    // Two slow handlers, one after the other. While the second one runs the screen shows what the first did.
+    let slow = |to| Turn { between: true, ..turn(Act::To(to), 40.0, Fault::No) };
+    for mate in [Mate::No, Mate::Fades] { for (first, then) in [(0.0, 180.0), (180.0, 0.0)] {
+        let mut run = vec![turn(Act::To(180.0 - first), 0.0, Fault::No)];
+        run.extend([QUIET; 120]);
+        run.extend([slow(first), slow(then)]);
+        let w = World::run(&run, (1, 0.0), (Mover::Presence, mate)).unwrap_or_else(|e| panic!("{first} {mate:?}: {e}"));
+        let turned = w.layers.iter().any(|(_, of)| matches!(of[0], Layer::Runs { on: Played { before: Some(_), path } } if path.arrives() == (then == 0.0)));
+        assert!(turned, "{first} {mate:?}: on the screen it goes back");
+    } }
+}
+
+#[test]
+fn one_that_is_taken_away_at_once_is_gone_with_the_apps_next_picture() {
+    let run = [turn(Act::Gone, 0.0, Fault::No), QUIET, turn(Act::To(0.0), 0.0, Fault::No), QUIET, QUIET, QUIET];
+    for cast in [(Mover::Presence, Mate::No), (Mover::Presence, Mate::Fades)] { for t in [turn(Act::Gone, 0.0, Fault::No), Turn { between: true, ..turn(Act::Gone, 0.0, Fault::No) }] {
+        let mut w = World::new((1, 0.0), cast);
+        for t in run { w.frame(t); }
+        assert_eq!((w.lifts, w.away.is_away()), (1, true), "{cast:?}: it comes in");
+        w.frame(t);
+        assert!(!w.away.is_away(), "{cast:?}: it has no way out to be seen");
+    } }
 }

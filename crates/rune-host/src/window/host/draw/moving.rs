@@ -56,8 +56,9 @@ fn media(at: Instant) -> f64 {
     media + at.saturating_duration_since(now).as_secs_f64() - now.saturating_duration_since(at).as_secs_f64()
 }
 
-/// The most that the groups may cover together, in windows: each pixel of it is four bytes.
-const MOST_COVERED: f64 = 2.5;
+/// The most that the groups may cover together, in windows: each pixel of it is four bytes. A hand-over
+/// takes one more window for a few refreshes, for the patch.
+const MOST_COVERED: f64 = 1.5;
 /// As many groups are remembered that couldn't go.
 const REFUSED: usize = 64;
 /// So many pixels of what has one colour are enough, each way.
@@ -192,7 +193,8 @@ impl WindowFrame<'_> {
         g.away.before_step(&mut rt.scene, ahead, due - step.dt);
         g.away.forget(due - OLDEST_INPUT);
         g.prepared = Some(offered);
-        rt.paint.leaving.offered = offered;
+        // What starts while something moves stays with the window anyway.
+        rt.paint.leaving.offered = offered && g.away.at_rest();
         g.tell(rt);
     }
 
@@ -245,7 +247,9 @@ impl WindowFrame<'_> {
         // Painted as if they were there, for layers to show them on their way. The window does so itself
         // with this frame, so it is painted once more, as it is.
         if !g.away.may_leave_out() && rt.paint.leaving.finished.iter().any(|id| !rt.scene.pose(*id, Mover::Presence).unwrap_or(Pose::REST).close(&Pose::REST)) {
-            rt.paint.leaving.away.clear();
+            let rune_runtime::runtime::paint::state::Leaving { away, unfit, finished, .. } = &mut rt.paint.leaving;
+            away.clear();
+            unfit.append(finished);
             rune_runtime::runtime::hooks::paint::build(rt);
         }
         if g.away.changes() { g.note(format_args!("changes hands or turns, due {:.3} seen {:.3}", due * 1e3, seen * 1e3)); }

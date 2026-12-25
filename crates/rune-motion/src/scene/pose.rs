@@ -39,12 +39,14 @@ impl Scene {
         }
     }
 
-    /// How `by` has `id` shown now.
+    /// How `by` has `id` shown now, if it is there.
     pub fn pose(&self, id: NodeId, by: Mover) -> Option<Pose> {
-        match by {
+        let moved = match by {
             Mover::Offset => self.store.get(id, prop::OFFSET).map(|offset| Pose { offset, ..Pose::REST }),
             Mover::Presence => self.presence_axes(id).ok().map(|p| p.pose(self.store.now())),
-        }
+        };
+        // What stands where it belongs may have no motion to its name any more.
+        moved.or_else(|| self.contains(id).then_some(Pose::REST))
     }
 
     /// Where a spring has brought `id`, now that it stands still: `None` when it moves or was put there.
@@ -65,7 +67,9 @@ impl Scene {
                 let path = path.later(-ahead);
                 let [there, shows] = *path.lanes();
                 let of = |p: Prop<f32>| p.id;
-                let (Some(i), Some((at0, at1))) = (self.slot(id), path.between_looks()) else { return false };
+                let (Some(i), Some((at0, at1)), Ok(own)) = (self.slot(id), path.between_looks(), self.presence_axes(id)) else { return false };
+                // All of it or nothing: the looks belong to the way.
+                if own.lanes().iter().zip(path.lanes()).any(|(a, b)| a.target.to_bits() != b.target.to_bits()) { return false; }
                 let both = self.presence_opacity_track(i).is_some();
                 self.set_presence_pair(i, at0, at1)
                     && self.store.set_spring_lanes(id, of(prop::PRESENCE), &[there])

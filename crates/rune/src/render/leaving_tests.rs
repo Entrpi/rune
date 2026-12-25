@@ -47,6 +47,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             match way {
                 "fades" => back.child(panel.key("group").transition(ease(Transition::opacity()))),
                 "dialog" => back.child(panel.key("group").transition(ease(Transition::scale(0.96)))),
+                // It rests elsewhere than its layout says, as something that was dragged.
+                "nudged" => back.child(panel.key("group").offset(40.0, 0.0).transition(ease(Transition::scale(0.96)))),
+                // Two under one fade: the window has them fade as one, over each other.
+                "pair" => back.child(el().absolute(0.0, 0.0).w_full().h_full().key("around").transition(ease(Transition::opacity())).clip_soft(0.0)
+                    .child(card().key("other").transition(ease(Transition::offset(0.0, 260.0)))).child(panel.key("group").transition(ease(Transition::offset(0.0, 260.0))))),
                 "sheet" => back
                     .child(el().absolute(0.0, 0.0).w_full().h_full().key("scrim").fill(Color { a: 0.5, ..Color::BLACK }).transition(ease(Transition::opacity())))
                     // As in the kit: what only fades around it shows nothing itself.
@@ -397,15 +402,34 @@ fn what_comes_and_goes_is_painted_as_it_rests_and_stays_so_on_its_way() {
     } } }
 }
 
-/// Something that shows itself and fades another that moves in it can't be taken apart.
+/// Something that shows itself and fades another that moves in it can't be taken apart, nor can two that
+/// fade as one. And what rests elsewhere than its layout says would be shown where that has it.
 #[test]
-fn what_fades_others_and_shows_something_itself_keeps_them() {
-    let mut rt = new("framed", 1.0);
-    rt.core_mut().paint.leaving.offered = true;
-    rt.update(|s, _| s.open = true);
-    rt.frame(1.0 / 120.0);
-    let m = moving(rt.core(), &[], 0.0);
-    assert!(m.others || m.groups.iter().any(|g| g.2.is_err()), "{m:?}");
+fn what_cannot_be_taken_apart_stays_with_the_window() {
+    for way in ["framed", "pair", "nudged"] {
+        let mut rt = new(way, 1.0);
+        rt.core_mut().paint.leaving.offered = true;
+        rt.update(|s, _| s.open = true);
+        rt.frame(1.0 / 120.0);
+        let m = moving(rt.core(), &[], 0.0);
+        assert!(m.others || m.groups.iter().any(|g| g.2.is_err()), "{way}: {m:?}");
+    }
+}
+
+/// One that couldn't go isn't painted for it again while it is there, for that takes a second paint.
+#[test]
+fn one_that_could_not_go_is_not_tried_again_before_it_comes_anew() {
+    let mut rt = new("dialog", 1.0);
+    let mut turn = |open: bool, unfit: bool| {
+        rt.core_mut().paint.leaving.offered = true;
+        rt.update(move |s, _| s.open = open);
+        rt.frame(1.0 / 120.0);
+        let taken: Vec<_> = rt.core().paint.leaving.taken.iter().map(|t| t.id).collect();
+        if unfit { rt.core_mut().paint.leaving.unfit = taken.clone(); }
+        for _ in 0..240 { rt.frame(1.0 / 120.0); }
+        taken.len()
+    };
+    assert_eq!([turn(true, true), turn(false, false), turn(true, false), turn(false, false)], [1, 0, 1, 1]);
 }
 
 #[test]

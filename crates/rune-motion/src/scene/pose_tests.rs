@@ -93,3 +93,25 @@ fn a_turn_keeps_its_place_and_speed_however_late_it_is_made() {
         }
     }
 }
+
+#[test]
+fn what_has_come_in_is_still_there_after_the_scene_gives_memory_back() {
+    let mut s = scene(Transition::opacity());
+    for _ in 0..200 { step(&mut s); }
+    s.shrink_to_live();
+    assert_eq!(s.pose(N, Mover::Presence), Some(Pose::REST));
+    s.unmount(N);
+    assert_eq!((s.pose(N, Mover::Presence), s.pose(N, Mover::Offset)), (None, None));
+}
+
+#[test]
+fn a_scene_that_does_not_follow_keeps_its_own_way() {
+    let mut s = scene(Transition::scale(0.96));
+    let path = s.path(N, Mover::Presence, 0.0).unwrap();
+    for _ in 0..9 { step(&mut s); }
+    // Sent out meanwhile, which the path knows nothing of.
+    s.remove(N);
+    let own = s.path(N, Mover::Presence, 0.0).unwrap();
+    assert!(!s.follow(N, Mover::Presence, &path, 0.0));
+    assert_eq!(s.path(N, Mover::Presence, 0.0).unwrap(), own);
+}

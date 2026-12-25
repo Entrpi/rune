@@ -138,8 +138,10 @@ const TURNS: usize = 3;
 const STEERED_WITHIN: f64 = 0.1;
 /// Paths kept for input made before the last turns.
 const PAST: usize = 16;
-/// Points the app and the screen may have a group apart and still agree where it is.
-const CLOSE: f32 = 0.5;
+/// Fainter than this nothing shows in 8 bits, and the scene has what goes out gone.
+const UNSEEN: f32 = 1.0 / 255.0;
+/// Sent out again when it is fainter than this, something is gone within a frame.
+const HARDLY: f32 = 0.01;
 /// For how long groups that have to come home may wait for a frame that has them where the screen does.
 const PATIENCE: f64 = 0.1;
 
@@ -150,6 +152,17 @@ type Back = Option<(Home, Option<f64>)>;
 /// How each of some groups is at rest, or that it isn't there. None while any of them is on its way.
 type Rests = Option<Vec<Option<Pose>>>;
 
+/// What the app has of a group that is away.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum App {
+    /// It where the screen has it.
+    Same,
+    /// It coming in, with hardly anything of it to be seen yet. Sent out now, it is gone at once.
+    Unshown,
+    /// It there already, or gone. Only the screen still shows it come or go.
+    Done,
+}
+
 /// A group that is away.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Going {
@@ -158,6 +171,7 @@ struct Going {
     track: Path,
     /// That turn. The frame under way brings it, if that is one that turns.
     owed: Option<Path>,
+    app: App,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -269,6 +283,9 @@ impl Away {
 
     pub fn is_away(&self) -> bool { !self.going().is_empty() }
 
+    /// Whether what starts to move now could go: the window has everything, and it stood still.
+    pub fn at_rest(&self) -> bool { self.state == State::Rest }
+
     /// Whether the picture being drawn leaves the groups out that are away or go with it.
     pub fn leaves_out(&self) -> bool {
         match self.state {
@@ -314,8 +331,8 @@ impl Away {
         match (now, may) {
             (Err(why), _) => Motion::Other(why),
             (Ok(now), may) if !away.is_empty() => Motion::Of(now, may),
-            // Home, what may not go is like anything else that can't.
-            (Ok(_), Err(why)) => Motion::Other(why),
+            // Home, what may not go is like anything else that can't. If nothing moves, nothing has to.
+            (Ok(now), Err(why)) if others || resting(&now).is_none() => Motion::Other(why),
             (Ok(now), _) if resting(&now).is_none() => Motion::Of(now, may),
             _ => Motion::Of(self.patch.iter().flat_map(|p| &p.of).map(|&(id, by)| (id, by, Does::Rests(scene.pose(id, by)))).collect(), may),
         }
@@ -330,13 +347,17 @@ impl Away {
     /// group, not from where the store has run on to unseen.
     pub fn before_step(&mut self, scene: &mut Scene, ahead: f64, first: f64) {
         if let State::Away { all, .. } = &mut self.state {
+            let unshown = |path: &Path, at: f64| path.arrives() && path.pose(at).opacity < HARDLY;
+            let last = scene.store().now() + self.ahead;
             for g in all {
+                if g.app != App::Done { g.app = if unshown(&g.track, last) { App::Unshown } else { App::Same }; }
                 // Nothing to put on another clock: what it does next is read on the new one.
                 let Ok(now) = read(scene, g, self.ahead) else { continue };
                 if !now.same_motion(&g.track) { g.owed = Some(g.leg.path.turned(&now, &g.track, first)); }
                 else if let Some(to) = g.owed { g.owed = Some(g.leg.path.turned(&to, &g.leg.path, first)); }
                 let goes = g.owed.unwrap_or(g.leg.path);
                 if scene.follow(g.leg.id, g.leg.by, &goes, ahead) { g.track = goes; }
+                if unshown(&goes, first) { g.app = App::Unshown; }
             }
         }
         (self.ahead, self.first) = (ahead, first);
@@ -451,15 +472,24 @@ impl Away {
                 for (g, (.., does)) in all.iter_mut().zip(&now) {
                     let path = g.leg.path;
                     g.owed = match does {
-                        Does::Goes(now) if !now.same_motion(&g.track) => { let to = path.turned(now, &g.track, seen); g.track = *now; Some(to) }
-                        Does::Goes(_) => { there = false; g.owed.map(|to| path.turned(&to, &path, seen)) }
-                        // What came in or went out is where it goes, or gone, as far as the app can tell. The
-                        // screen may be behind, for the app stood still, and has to see it get there.
-                        Does::Rests(rests) if g.leg.by == Mover::Presence && path.arrives() != rests.is_some() => { g.track = path.goes(rests.is_some(), seen); Some(g.track) }
+                        Does::Goes(now) if !now.same_motion(&g.track) => { let to = path.turned(now, &g.track, seen); (g.track, g.app) = (*now, App::Same); Some(to) }
+                        Does::Goes(_) => { g.app = App::Same; there = false; g.owed.map(|to| path.turned(&to, &path, seen)) }
+                        // Sent the other way before the app had it move at all, it is there for the app, or gone.
+                        // The screen went on meanwhile, and has yet to see it come or go. So also when the frame
+                        // that was to say so got lost.
+                        Does::Rests(rests) if g.leg.by == Mover::Presence && path.arrives() != rests.is_some() && (rests.is_some() || g.app != App::Same) => {
+                            (g.track, g.app) = (path.goes(rests.is_some(), seen), App::Done);
+                            Some(g.track)
+                        }
                         Does::Rests(rests) => {
-                            let ended = path.end() <= seen;
+                            // What goes out is over once nobody can see it. One that doesn't fade itself is gone for
+                            // the app with whatever fades it.
+                            let faint = |pose: Pose| pose.opacity < UNSEEN;
+                            let unseen = !path.arrives() && rests.is_none() && (faint(path.pose(seen)) || (g.app == App::Same && !faint(path.rest())));
+                            let ended = unseen || path.end() <= seen;
                             there &= ended;
-                            put |= g.leg.by == Mover::Offset && !(ended && rests.is_some_and(|p| p.close(&path.rest())));
+                            // Put somewhere, or taken away with no way out.
+                            put |= if g.leg.by == Mover::Presence { path.arrives() != rests.is_some() } else { !(ended && rests.is_some_and(|p| p.close(&path.rest()))) };
                             None
                         }
                     };
@@ -480,7 +510,7 @@ impl Away {
                     // one, which looks like a frame that is missed. In an app whose every frame is later than
                     // that they jump, as anything does there that the window moves.
                     let same = all.iter().zip(&now).all(|(g, (.., does))| match does {
-                        Does::Goes(now) => now.pose(due).apart(&g.leg.path.pose(due)) <= CLOSE,
+                        Does::Goes(now) => now.pose(due).close(&g.leg.path.pose(due)),
                         Does::Rests(rests) => rests.unwrap_or(g.leg.path.rest()).close(&g.leg.path.pose(seen)),
                     });
                     if (same && seen - due <= 2.0 * period) || seen >= by {
@@ -504,7 +534,7 @@ impl Away {
                 self.was(legs.iter().map(|leg| leg.path.start()).fold(f64::INFINITY, f64::min), None);
                 self.why = None;
                 self.patch = Some(Patch { of: of(&legs), rests: None });
-                self.state = State::Away { all: legs.iter().map(|leg| Going { leg: *leg, track: leg.path, owed: None }).collect(), back: None };
+                self.state = State::Away { all: legs.iter().map(|leg| Going { leg: *leg, track: leg.path, owed: None, app: App::Same }).collect(), back: None };
                 Effects::two(Effect::Under, Effect::Show(legs))
             }
             State::Lifting { ready, .. } => { self.state = State::Moves; if ready { Effects::one(Effect::Whole) } else { Effects::none() } }

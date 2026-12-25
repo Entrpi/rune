@@ -65,24 +65,28 @@ fn starts(rt: &RuntimeCore, id: NodeId, by: Mover) -> bool {
 pub fn choose(rt: &mut RuntimeCore) {
     rt.paint.leaving.taken.clear();
     rt.paint.leaving.finished.clear();
+    // In the frame that is the first without them: when they come anew they have the same name.
+    rt.paint.leaving.unfit.retain(|id| rt.scene.contains(*id));
     let mut all = rt.paint.leaving.away.clone();
     let offered = std::mem::take(&mut rt.paint.leaving.offered);
     if all.is_empty() {
         if !offered { return; }
         let (movers, others) = movers(rt, &[]);
-        if others || !movers.iter().all(|&(id, by)| starts(rt, id, by) && !rt.paint.leaving.refused.contains(&id)) { return; }
+        let cannot = |id: NodeId| rt.paint.leaving.refused.contains(&id) || rt.paint.leaving.unfit.contains(&id);
+        if others || !movers.iter().all(|&(id, by)| starts(rt, id, by) && !cannot(id)) { return; }
         all = movers;
     }
     let taken: Vec<Taken> = all.iter().map(|&(id, by)| Taken { id, by, veil: by == Mover::Presence && veils(rt, id, &all) }).collect();
     rt.paint.leaving.taken = taken;
 }
 
-/// Whether `id` shows nothing itself, and only fades others of `all` that are inside it.
+/// Whether `id` shows nothing itself, and only fades another of `all` that is inside it. Several would fade
+/// as one in the window, and each by itself in layers of their own.
 fn veils(rt: &RuntimeCore, id: NodeId, all: &[(NodeId, Mover)]) -> bool {
     let slot = |id| rt.tree.slot_of_id(id);
     let Some(i) = slot(id) else { return false };
     let inside: Vec<usize> = all.iter().filter(|(other, _)| *other != id).filter_map(|(other, _)| slot(*other)).filter(|j| rt.tree.is_descendant(*j, i)).collect();
-    if inside.is_empty() || !rt.scene.path(id, Mover::Presence, 0.0).or_else(|none| rt.scene.arrived(id, Mover::Presence).ok_or(none)).is_ok_and(|p| p.only_fades()) { return false; }
+    if inside.len() != 1 || !rt.scene.path(id, Mover::Presence, 0.0).or_else(|none| rt.scene.arrived(id, Mover::Presence).ok_or(none)).is_ok_and(|p| p.only_fades()) { return false; }
     let shows = |j: usize| rt.live_own_paints(j, 1.0) > 0 || rt.tree.node(j).looping.is_some();
     if shows(i) { return false; }
     let mut sub = SameBandSubtree::descendants(&rt.tree, i);
