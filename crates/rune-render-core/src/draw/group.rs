@@ -12,12 +12,6 @@ use crate::pass::ActivePass;
 use crate::{BatchBind, MAX_SPATIAL_NODES, Renderer, SpatialNode};
 
 impl Renderer {
-    /// Leaves the draws of scope `sid` out of every frame drawn from now on, or none.
-    pub fn leave_out(&mut self, sid: Option<u16>) { self.left_out = sid; }
-
-    /// The scope the frame's picture leaves out.
-    pub fn left_out(&self) -> Option<u16> { self.left_out }
-
     /// Draws scope `sid` of the frame just prepared into `view`, cleared to nothing: the part of it
     /// inside `crop` (`[x0, y0, x1, y1]`, window pixels at offset zero), whose size `view` has.
     ///

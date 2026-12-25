@@ -640,6 +640,10 @@ impl Eq for NoopSurfaceTexture {}
 impl NoopSurfaceTexture {
     #[inline]
     pub fn present(self) {}
+
+    /// Nothing gets to a screen.
+    #[inline]
+    pub fn present_shown(self) -> bool { false }
 }
 
 /// Headless surface that refuses every configuration (matching `wgpu/noop` and

@@ -66,6 +66,15 @@ pub(crate) fn select_hoist_bounds<'a>(
 }
 
 impl Renderer {
+    /// Leaves the draws of spatial scope `sid` out of every frame drawn from now on, or none.
+    pub fn leave_out(&mut self, sid: Option<u16>) { self.left_out = sid; }
+
+    /// Frames aren't drawn from chunks here, so no scope can be drawn by itself.
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    pub fn draw_group(&self, _: &rune_gpu::Device, _: &mut rune_gpu::CommandEncoder, _: &rune_gpu::TextureView, _: u16, _: [i32; 4]) -> bool { false }
+}
+
+impl Renderer {
     /// Draws uploaded instances `range` into a pass whose target has `format` (the renderer's
     /// own, or one added with `add_format`). Call `encode_layers` before opening the pass.
     /// Scopes are atomic: list/range boundaries must not bisect a layer.
