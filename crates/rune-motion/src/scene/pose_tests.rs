@@ -128,6 +128,11 @@ fn what_is_sent_back_and_forth_with_hardly_anything_of_it_to_be_seen_stays_on_it
             let next = path.goes(there, at);
             let (a, b) = (path.pose(at), next.pose(at));
             assert!(a.close(&b), "{first}, turn {k}: from {a:?} to {b:?}");
+            // As fast as before, in points and in size.
+            let speed = |p: &crate::Path, from: f64| { let (a, b) = (p.pose(from), p.pose(from + 2e-4)); [b.offset.x - a.offset.x, b.offset.y - a.offset.y, 100.0 * (b.scale - a.scale)].map(|v| v * 5e3) };
+            let (was, is) = (speed(&path, at - 2e-4), speed(&next, at));
+            assert!(was.iter().zip(&is).all(|(a, b)| (a - b).abs() < 25.0 + 0.1 * a.abs()), "{first}, turn {k}: speed {was:?} and {is:?}");
+            assert!(there || next.rest().opacity == 0.0, "{first}, turn {k}: a trace of it stays: {:?}", next.rest());
             // Never beyond where it is absent, nor far past where it rests.
             let far = |p: &Pose| p.offset.y > entrance.pose(entrance.start()).offset.y * 1.02 + 0.5 || p.offset.y < -20.0 || !(0.9..1.05).contains(&p.scale);
             if let Some(p) = next.poses(at).find(far) { panic!("{first}, turn {k} at {at}: goes by {p:?}"); }
@@ -135,5 +140,44 @@ fn what_is_sent_back_and_forth_with_hardly_anything_of_it_to_be_seen_stays_on_it
             at += 0.012;
         }
         assert!(path.rest().close(&Pose::REST), "{first}: {:?}", path.rest());
+    } }
+}
+
+#[test]
+fn what_turns_again_and_again_goes_on_from_where_it_is_as_fast_as_it_is() {
+    // Also when it comes in another way than it goes out.
+    let ways = [
+        Transition::offset(0.0, 180.0), Transition::scale(0.96), Transition::opacity(), Transition::asymmetric(Transition::offset(-180.0, 0.0), Transition::offset(0.0, 180.0)),
+        Transition::asymmetric(Transition::move_edge(Edge::Bottom), Transition::opacity()), Transition::offset(40.0, 0.0).fade_last(0.3),
+    ];
+    for (n, way) in ways.into_iter().enumerate() { for gaps in [[1, 1, 1, 1], [2, 5, 1, 3], [14, 2, 2, 9], [30, 1, 40, 1], [58, 2, 57, 3]] {
+        let mut s = scene(way);
+        let mut shown = s.path(N, Mover::Presence, 0.0).unwrap();
+        for (k, gap) in gaps.into_iter().enumerate() {
+            for _ in 0..gap { step(&mut s); }
+            let before = s.path(N, Mover::Presence, 0.0).unwrap_or(shown);
+            let there = k % 2 == 1;
+            if there { let spec = NodeSpec::new(Rect::new(100.0, 80.0, 320.0, 200.0)).transition(way.springs(SpringPair::new(SPRING, SPRING))); s.insert(N, spec, Mount::Animated); } else { s.remove(N); }
+            step(&mut s);
+            // Too faint to have a way out.
+            let Ok(next) = s.path(N, Mover::Presence, 0.0) else { break };
+            let at = s.store().now();
+            let turned = shown.turned(&next, &before, at);
+            let what = format!("way {n}, gaps {gaps:?}, turn {k}");
+            let (a, b) = (shown.pose(at), turned.pose(at));
+            assert!(a.close(&b), "{what}: from {a:?} to {b:?}");
+            let speed = |p: &crate::Path, from: f64| { let (a, b) = (p.pose(from), p.pose(from + 2e-4)); [b.offset.x - a.offset.x, b.offset.y - a.offset.y, 100.0 * (b.scale - a.scale)].map(|v| v * 5e3) };
+            let (was, is) = (speed(&shown, at - 2e-4), speed(&turned, at));
+            // Of the speed it has it keeps what leads where it goes now, and no more.
+            let size = |v: [f32; 3]| v.iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!(size(is) <= size(was) * 1.1 + 25.0, "{what}: speed {was:?} and {is:?}");
+            if n != 3 && n != 4 { assert!(was.iter().zip(&is).all(|(a, b)| (a - b).abs() < 25.0 + 0.1 * a.abs()), "{what}: speed {was:?} and {is:?}"); }
+            assert_eq!(turned.arrives(), there, "{what}");
+            // The scene goes along, and shows what the path does.
+            assert!(s.follow(N, Mover::Presence, &turned, 0.0), "{what}: it follows");
+            let own = s.path(N, Mover::Presence, 0.0).unwrap();
+            for ms in [0, 8, 40, 200] { let t = at + f64::from(ms) / 1e3; let (a, b) = (own.pose(t), turned.pose(t)); assert!(same(a, b), "{what}, {ms} ms on: the scene {a:?}, the path {b:?}"); }
+            shown = turned;
+        }
     } }
 }
