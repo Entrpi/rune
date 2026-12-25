@@ -204,7 +204,8 @@ fn plain(rt: &RuntimeCore, sid: u16, crop: [i32; 4]) -> Option<[i32; 4]> {
     let mut all = rt.paint.spatial.draw_chunks().iter().filter(|c| c.spatial_id == sid).flat_map(|c| &rt.instances[c.range.clone()]);
     let (Some(q), None) = (all.next(), all.next()) else { return None };
     let whole = |k: usize, most: bool| {
-        let (a, b) = (q.rect[k], q.clip[k]);
+        // A place and a size, and two corners.
+        let (a, b) = (if most { q.rect[k - 2] + q.rect[k] } else { q.rect[k] }, q.clip[k]);
         let v = if most { a.min(b) } else { a.max(b) };
         (v == v.round()).then_some(v)
     };

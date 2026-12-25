@@ -45,6 +45,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             let panel = card().size(180.0, 90.0).shadow(6.0, 4.0, Color { a: 0.4, ..Color::BLACK }).child(text("a panel").font(TextStyle::new(13.0, 400.0)));
             let ease = |t: Transition| t.springs(SpringPair::new(SPRING, SPRING));
             match way {
+                // One shape and nothing else.
+                "square" => back.child(card().size(180.0, 90.0).radius(0.0).key("group").transition(ease(Transition::opacity()))),
+                "round" => back.child(card().size(180.0, 90.0).key("group").transition(ease(Transition::opacity()))),
+                "shaded" => back.child(card().size(180.0, 90.0).radius(0.0).gradient(grey(0.2), grey(0.9)).key("group").transition(ease(Transition::opacity()))),
+                "cut" => back.child(el().absolute(60.0, 60.0).size(100.0, 200.0).key("clip").clip_y().child(card().absolute(-10.0, -10.0).size(180.0, 90.0).radius(0.0).key("group").transition(ease(Transition::opacity())))),
+                "edged" => back.child(card().size(180.0, 90.0).radius(0.0).border(2.0, grey(0.9)).key("group").transition(ease(Transition::opacity()))),
                 "fades" => back.child(panel.key("group").transition(ease(Transition::opacity()))),
                 "dialog" => back.child(panel.key("group").transition(ease(Transition::scale(0.96)))),
                 // It rests elsewhere than its layout says, as something that was dragged.
@@ -165,13 +171,17 @@ fn two_that_start_together_can_go_together_in_the_order_they_are_painted() {
 #[test]
 fn a_change_of_what_it_shows_shows() {
     let mut rt = new("rows", 1.0);
-    let (id, picture, _) = first(&mut rt, [0.0, 90.0]);
+    let (id, _, _) = first(&mut rt, [0.0, 90.0]);
+    let path = rt.core().scene.path(id, Mover::Offset, 0.0).unwrap();
     rt.core_mut().paint.leaving.away = vec![(id, Mover::Offset)];
-    rt.state.n = 7;
-    rt.invalidate();
-    rt.frame(1.0 / 120.0);
-    let now = moving(rt.core(), &[], 0.0).groups[0].2;
-    assert!(now.is_err() || now != picture.map(Shows::Picture), "it goes home, or its picture is another: {now:?}");
+    let mut content = |n: usize| {
+        rt.state.n = n;
+        rt.invalidate();
+        rt.frame(1.0 / 120.0);
+        picture(moving(rt.core(), &[(id, Mover::Offset, path)], rt.core().scene.store().now()).groups[0].2).map(|p| p.content)
+    };
+    let all = [0, 0, 7, 7, 8].map(&mut content);
+    assert!(all.iter().all(|c| c.is_ok()) && all[0] == all[1] && all[1] != all[2] && all[2] == all[3] && all[3] != all[4], "{all:?}");
 }
 
 #[test]
@@ -331,6 +341,12 @@ fn laid(window: &[u8], own: &[Vec<u8>], all: &[Picture], (w, h): (i32, i32), i: 
     let (x, y, c) = ((i / 4) as i32 % w, (i / 4) as i32 / w, i % 4);
     debug_assert!(y < h);
     all.iter().zip(own).fold(f32::from(window[i]), |under, (m, own)| {
+        // Of one colour it takes a corner, for all of it.
+        let (x, y) = match m.plain {
+            Some(area) if x < area[0] || x >= area[2] || y < area[1] || y >= area[3] => return under,
+            Some(area) => (area[0], area[1]),
+            None => (x, y),
+        };
         if x < m.crop[0] || x >= m.crop[2] || y < m.crop[1] || y >= m.crop[3] { return under; }
         let j = ((y - m.crop[1]) * (m.crop[2] - m.crop[0]) + x - m.crop[0]) as usize * 4;
         f32::from(own[j + c]) + under * (1.0 - f32::from(own[j + 3]) / 255.0)
@@ -343,7 +359,7 @@ fn laid(window: &[u8], own: &[Vec<u8>], all: &[Picture], (w, h): (i32, i32), i: 
 fn what_comes_and_goes_is_painted_as_it_rests_and_stays_so_on_its_way() {
     use crate::render::Gpu;
     let Some(gpu) = Gpu::test_headless() else { return };
-    for way in ["fades", "dialog", "sheet", "drawer"] { for scale in [1.0, 1.5, 2.0] { for goes_out in [false, true] {
+    for way in ["fades", "square", "shaded", "edged", "cut", "dialog", "sheet", "drawer"] { for scale in [1.0, 1.5, 2.0] { for goes_out in [false, true] {
         let what = format!("{way} at {scale}, {}", if goes_out { "out" } else { "in" });
         let settle = |rt: &mut Runtime<State>| for _ in 0..240 { rt.frame(1.0 / 120.0); };
         // The window with them there for good. What scrolls is somewhere on the way.
@@ -383,9 +399,8 @@ fn what_comes_and_goes_is_painted_as_it_rests_and_stays_so_on_its_way() {
         let (window, own) = drawn(&mut rt, &gpu, scale, &now);
         // The shade is one colour, and nothing else is.
         for (k, (p, own)) in now.iter().zip(&own).enumerate() {
-            assert_eq!(p.plain.is_some(), way == "sheet" && k == 0, "{what}: {p:?}");
-            let Some(area) = p.plain else { continue };
-            assert_eq!(area, [0, 0, (SIZE.0 * scale) as i32, (SIZE.1 * scale) as i32]);
+            assert_eq!(p.plain.is_some(), (way == "sheet" && k == 0) || way == "square" || way == "cut", "{what}: {p:?}");
+            if p.plain.is_none() { continue; }
             assert!(own.chunks(4).all(|px| px == &own[..4]), "{what}: not one colour");
         }
         // The window doesn't have them.
@@ -413,6 +428,19 @@ fn what_cannot_be_taken_apart_stays_with_the_window() {
         rt.frame(1.0 / 120.0);
         let m = moving(rt.core(), &[], 0.0);
         assert!(m.others || m.groups.iter().any(|g| g.2.is_err()), "{way}: {m:?}");
+    }
+}
+
+/// Only what is one colour all over is shown from a few pixels of it.
+#[test]
+fn only_a_plain_rectangle_is_taken_for_one_colour() {
+    for (way, plain) in [("square", true), ("round", false), ("edged", false), ("shaded", false)] {
+        let mut rt = new(way, 1.0);
+        rt.core_mut().paint.leaving.offered = true;
+        rt.update(|s, _| s.open = true);
+        rt.frame(1.0 / 120.0);
+        let all = pictures(&all_of(&rt, &[], way));
+        assert_eq!(all.iter().map(|p| p.plain.is_some()).collect::<Vec<_>>(), [plain], "{way}");
     }
 }
 

@@ -618,6 +618,9 @@ fn what_the_window_moves_when_another_comes_home_stays_with_it() {
     let cast = (Mover::Offset, Mate::Other);
     let w = World::run(&[turn(Act::Throw(180.0), 0.0, Fault::No), QUIET, turn(Act::MateTo(180.0), 0.0, Fault::No), turn(Act::Put(33.0), 0.0, Fault::No)], (1, 0.0), cast).unwrap();
     assert_eq!(w.lifts, 1);
+    // Or it is just there when the other starts, in a frame that isn't seen.
+    let run = [turn(Act::Gone, 0.0, Fault::No), turn(Act::Put(33.0), 0.0, Fault::No), turn(Act::Nothing, 40.0, Fault::No), turn(Act::To(-60.0), 18.4, Fault::Covered), turn(Act::To(-60.0), 0.0, Fault::Lost), turn(Act::Nothing, 18.4, Fault::No)];
+    assert_eq!(World::run(&run, (1, 0.0), (Mover::Presence, Mate::Other)).unwrap().lifts, 1);
 }
 
 #[test]

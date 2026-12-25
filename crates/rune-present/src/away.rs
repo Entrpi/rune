@@ -347,17 +347,15 @@ impl Away {
     /// group, not from where the store has run on to unseen.
     pub fn before_step(&mut self, scene: &mut Scene, ahead: f64, first: f64) {
         if let State::Away { all, .. } = &mut self.state {
-            let unshown = |path: &Path, at: f64| path.arrives() && path.pose(at).opacity < HARDLY;
             let last = scene.store().now() + self.ahead;
             for g in all {
-                if g.app != App::Done { g.app = if unshown(&g.track, last) { App::Unshown } else { App::Same }; }
+                if g.app != App::Done { g.app = if g.track.arrives() && g.track.pose(last).opacity < HARDLY { App::Unshown } else { App::Same }; }
                 // Nothing to put on another clock: what it does next is read on the new one.
                 let Ok(now) = read(scene, g, self.ahead) else { continue };
                 if !now.same_motion(&g.track) { g.owed = Some(g.leg.path.turned(&now, &g.track, first)); }
                 else if let Some(to) = g.owed { g.owed = Some(g.leg.path.turned(&to, &g.leg.path, first)); }
                 let goes = g.owed.unwrap_or(g.leg.path);
                 if scene.follow(g.leg.id, g.leg.by, &goes, ahead) { g.track = goes; }
-                if unshown(&goes, first) { g.app = App::Unshown; }
             }
         }
         (self.ahead, self.first) = (ahead, first);
