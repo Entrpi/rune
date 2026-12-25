@@ -30,8 +30,12 @@ use crate::platform::macos::moving::{GroupLayers, LONGEST, Place, media_now};
     fate: Arc<AtomicU8>,
     /// The window's own picture isn't what it showed last.
     whole: bool,
-    /// The frame under way was stepped after [`WindowFrame::moving_before_step`].
-    prepared: bool,
+    /// The frame under way was stepped after [`WindowFrame::moving_before_step`], and whether something
+    /// could go with it.
+    prepared: Option<bool>,
+    /// The frame under way has been painted for groups to go that can't after all: some are in it as if
+    /// they were there already. Nobody may see it.
+    spoiled: bool,
     /// How many movements stayed with the window or came back to it before their end, by [`Home`], how many
     /// went, and how much input was too old to place. Told at the end with `RUNE_MOTION_LOG`.
     stayed: Vec<(Home, u32)>,
@@ -54,6 +58,8 @@ fn media(at: Instant) -> f64 {
 
 /// The most that the groups may cover together, in windows: each pixel of it is four bytes.
 const MOST_COVERED: f64 = 2.5;
+/// As many groups are remembered that couldn't go.
+const REFUSED: usize = 64;
 /// So many pixels of what has one colour are enough, each way.
 const PLAIN: i32 = 4;
 /// How long after the step the layers of a frame are handed over, or so: a movement is that much further
@@ -65,7 +71,7 @@ const OLDEST_INPUT: f64 = 60.0;
 impl MovingGroup {
     #[doc(hidden)] pub fn new() -> Self {
         Self {
-            away: Away::default(), layers: GroupLayers::default(), pictures: Vec::new(), drawn: Vec::new(), made_for: ((0, 0), 0.0), refresh: (0.0, 0.0), fate: Arc::default(), whole: false, prepared: false,
+            away: Away::default(), layers: GroupLayers::default(), pictures: Vec::new(), drawn: Vec::new(), made_for: ((0, 0), 0.0), refresh: (0.0, 0.0), fate: Arc::default(), whole: false, prepared: None, spoiled: false,
             stayed: Vec::new(), went: 0, too_old: Default::default(), log: rune_core::env::var_os("RUNE_MOTION_LOG").is_some(),
         }
     }
@@ -185,7 +191,7 @@ impl WindowFrame<'_> {
         let ahead = due - (rt.scene.store().now() + step.total());
         g.away.before_step(&mut rt.scene, ahead, due - step.dt);
         g.away.forget(due - OLDEST_INPUT);
-        g.prepared = true;
+        g.prepared = Some(offered);
         rt.paint.leaving.offered = offered;
         g.tell(rt);
     }
@@ -211,7 +217,7 @@ impl WindowFrame<'_> {
         let g = &mut l.native.moving;
         let (due, now) = (media(frame_time) + period, media_now());
         // Without that the store's clock says nothing about the screen's.
-        let prepared = std::mem::take(&mut g.prepared);
+        let offered = g.prepared.take().unwrap_or(false);
         // Work that ran past the refresh this frame was for is seen with a later one.
         let seen = due.max(now + period);
         // Its layers are handed over once the GPU has drawn them, and seen with the next refresh.
@@ -227,7 +233,7 @@ impl WindowFrame<'_> {
             Ok(shows) if !away.is_empty() && !g.as_drawn(*id, shows) => Err(Home::Changes),
             Ok(_) if too_long(*id, *by) => Err(Home::NotASpring),
             Ok(_) => Ok(()),
-        }).and(if covers > MOST_COVERED * f64::from(l.config.width) * f64::from(l.config.height) { Err(Home::TooBig) } else if !rt.paint.leaving.offered || !prepared { Err(Home::Window) } else { Ok(()) });
+        }).and(if covers > MOST_COVERED * f64::from(l.config.width) * f64::from(l.config.height) { Err(Home::TooBig) } else if !offered { Err(Home::Window) } else { Ok(()) });
         // Without a scope of its own the window can't leave one out: then all are home with this frame. One
         // that shows nothing isn't in the window's picture anyway.
         let scoped = |id: NodeId| rt.paint.spatial.rigid.scopes.iter().any(|rs| rs.by_offset && rs.node_id == id);
@@ -239,7 +245,6 @@ impl WindowFrame<'_> {
         // Painted as if they were there, for layers to show them on their way. The window does so itself
         // with this frame, so it is painted once more, as it is.
         if !g.away.may_leave_out() && rt.paint.leaving.finished.iter().any(|id| !rt.scene.pose(*id, Mover::Presence).unwrap_or(Pose::REST).close(&Pose::REST)) {
-            rt.paint.leaving.offered = false;
             rt.paint.leaving.away.clear();
             rune_runtime::runtime::hooks::paint::build(rt);
         }
@@ -254,6 +259,8 @@ fn period(l: &Win) -> f64 { l.native.pacing.as_ref().map_or(1.0 / 60.0, |p| p.hw
 /// is given before the screen can have the frame, which isn't to be seen before the time that returns,
 /// and says whether it did, or whether the frame was handed over if it was given nothing.
 #[doc(hidden)] pub fn present_moving(g: &mut MovingGroup, present: impl FnOnce(Option<&mut dyn FnMut() -> Option<f64>>) -> bool) {
+    // The next one has them on their way, as ever.
+    if std::mem::take(&mut g.spoiled) { g.whole = true; g.note(format_args!("a frame that nobody may see")); return; }
     if !g.away.changes() { present(None); return; }
     let shown = if g.away.patches() {
         // The layers mustn't be seen later than the frame, and it not before the patch that covers them.
@@ -304,7 +311,14 @@ impl Host {
             }) && g.layers.make_patch(gpu, renderer, (l.config.width, l.config.height), f64::from(scale));
             let effects = g.away.step(Event::Ready(ok));
             g.act(effects);
-            if !ok { g.layers.drop_drawn(); }
+            if !ok {
+                g.layers.drop_drawn();
+                let leaving = &mut self.app.rt_mut().paint.leaving;
+                g.spoiled = !leaving.finished.is_empty();
+                // Not again: it would cost a frame each time.
+                if leaving.refused.len() + g.pictures.len() > REFUSED { leaving.refused.clear(); }
+                leaving.refused.extend(g.pictures.iter().map(|(id, _)| *id));
+            }
             g.drawn.clone_from(&g.pictures);
             g.made_for = ((l.config.width, l.config.height), l.window.scale_factor() as f32);
         } else if g.away.patches() {

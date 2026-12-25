@@ -66,10 +66,11 @@ pub fn choose(rt: &mut RuntimeCore) {
     rt.paint.leaving.taken.clear();
     rt.paint.leaving.finished.clear();
     let mut all = rt.paint.leaving.away.clone();
+    let offered = std::mem::take(&mut rt.paint.leaving.offered);
     if all.is_empty() {
-        if !rt.paint.leaving.offered { return; }
+        if !offered { return; }
         let (movers, others) = movers(rt, &[]);
-        if others || !movers.iter().all(|&(id, by)| starts(rt, id, by)) { return; }
+        if others || !movers.iter().all(|&(id, by)| starts(rt, id, by) && !rt.paint.leaving.refused.contains(&id)) { return; }
         all = movers;
     }
     let taken: Vec<Taken> = all.iter().map(|&(id, by)| Taken { id, by, veil: by == Mover::Presence && veils(rt, id, &all) }).collect();

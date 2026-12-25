@@ -32,8 +32,10 @@ use super::*;
 /// What paint has to know of groups the system may move ([`rune_present::away`]).
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct Leaving {
-    /// The window could give some away with this frame.
+    /// The window could give some away with the next paint. That uses the offer up.
     #[doc(hidden)] pub offered: bool,
+    /// Those that couldn't be drawn by themselves when it came to it.
+    #[doc(hidden)] pub refused: Vec<rune_motion::NodeId>,
     /// Those that are away, and what moves each.
     #[doc(hidden)] pub away: Vec<(rune_motion::NodeId, rune_motion::Mover)>,
     /// Those that this frame paints to be shown by themselves: the ones away, or if there are none, ones
