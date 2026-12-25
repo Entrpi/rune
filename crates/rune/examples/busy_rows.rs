@@ -48,8 +48,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         c.child(el().key(format!("r{i}")).w_full().h(h).child(text(if i == 3 && s.n > 0 { format!("changed {} times", s.n) } else { line(i, characters) }).font(TextStyle::new((h * 0.72).min(14.), 400.)))
             .on_press(move |_: &mut State, _: &mut Tx| println!("row {i} {:.6}", stamp())))
     }) };
-    // `BUSY_MARK=1`: a white bar that moves with the rows, for a watcher of the screen.
-    let list = if std::env::var_os("BUSY_MARK").is_some() { list.child(el().absolute(780., 0.).key("mark").size(16., 40.).fill(Color::WHITE)) } else { list };
+    // `BUSY_MARK=1`: a white bar that moves with the rows, for a watcher of the screen. `BUSY_MARK=soft`: one
+    // that lets half through, so that it is brighter where it is drawn twice.
+    let list = if let Ok(mark) = std::env::var("BUSY_MARK") { list.child(el().absolute(780., 0.).key("mark").size(16., 40.).fill(Color { a: if mark == "soft" { 0.5 } else { 1.0 }, ..Color::WHITE })) } else { list };
     el().w_full().h_full().fill(Color::BLACK)
         .child({
             let list = list.absolute(if on("BUSY_CLIP") { 0. } else { 20. }, if on("BUSY_CLIP") { 0. } else { 20. }).size(800., 480.).key("list").live_offset(s.x.smooth(SPRING));
@@ -143,14 +144,16 @@ fn main() {
         sleep(Duration::from_millis(900));
         for k in 0..arg(5, "6").parse::<u32>().unwrap() {
             h.update(|s, _| { s.up = !s.up; s.x.set([0., if s.up { 180. } else { 0. }]); println!("go {} {:.6}", s.up, stamp()); });
-            sleep(Duration::from_millis(135));
+            // `BUSY_WAIT=<ms>`: how long after it started the pause comes, `BUSY_STEP=<ms>` later each time.
+            let ms = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+            sleep(Duration::from_millis(ms("BUSY_WAIT", 135) + u64::from(k) * ms("BUSY_STEP", 0)));
             if arg(4, "update") == "update" { h.update_if(|_, _| { block(); false }); }
             if arg(4, "update") == "press" { click(930., 50.); }
             // Clicks on the rows at different moments of the pause.
             let wait = Duration::from_millis(20 + (u64::from(k) * 37) % 100);
             if arg(6, "") == "click" { sleep(wait); click(300., 260.); }
             // `BUSY_REST=<ms>`: how long the rows rest between two moves.
-            sleep(pause() + Duration::from_millis(std::env::var("BUSY_REST").ok().and_then(|v| v.parse().ok()).unwrap_or(700)));
+            sleep(pause() + Duration::from_millis(ms("BUSY_REST", 700)));
         }
         h.quit();
     });
