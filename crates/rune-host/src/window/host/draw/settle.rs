@@ -200,6 +200,8 @@ impl WindowFrame<'_> {
             l.native.metal_alpha.note_presented(self.state.used_metal_alpha);
             l.native.materials.note_frame_presented(self.state.transactional, self.resizing, self.host.ime_waits);
             l.redraw_step(redraw_ev);
+            // Only now: what is asked for during a frame counts as drawn with it.
+            if l.native.moving.wants_frame() { l.request_redraw(); }
             if let Some(pacing) = &mut l.native.pacing {
                 pacing.presented(submitted);
             }

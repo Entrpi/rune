@@ -217,7 +217,7 @@ mod live {
             };
             let dot_cycles = crate::platform::macos::dot_cycle::DotCycleLayers::new(materials.present_flag());
             let carets = crate::platform::macos::caret::CaretLayers::new(materials.present_flag());
-            let moving = crate::window::host::draw::moving::MovingGroup::new(materials.present_flag());
+            let moving = crate::window::host::draw::moving::MovingGroup::new();
             let slot_wake = {
                 let handle = self.native_handle.clone();
                 crate::window::surface::MetalSlotWake::new(Arc::new(move |ticket| {

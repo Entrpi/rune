@@ -6,9 +6,9 @@
 //! and a press finds it where it was.
 //!
 //! Pictures and layers don't get to the screen together. On a Mac, what changes about a layer is seen
-//! in the refresh it was meant for, and a window's picture handed over at the same moment one refresh
-//! later, also in one transaction and with the GPU done. Nothing says it always is, so everything runs
-//! both ways.
+//! with the next refresh, and a window's picture handed over at the same moment one refresh later,
+//! also in one transaction and with the GPU done. Rune draws a picture for the refresh it is seen in.
+//! Nothing says it always is so, and everything runs as if both came with the next refresh too.
 
 use super::*;
 use rune_core::runtime_pods::frame_clock::{MAX_GAP, split};
@@ -42,6 +42,10 @@ const QUIET: Turn = turn(Act::Nothing, 0.0, Fault::No);
 
 #[derive(Clone, Copy, Debug)]
 enum Layer { Gone, Runs { on: Played } }
+/// What becomes of the patch: a picture of the window, over which the layer is or which is over the layer
+/// from some time on.
+#[derive(Clone, Copy, Debug)]
+enum Cover { Bare, Under(Has), Over(Has, f64) }
 
 fn y(on: &Played, at: f64) -> f32 { on.at(at).y }
 
@@ -59,8 +63,7 @@ struct World {
     /// The window's pictures, each with the first refresh that has it.
     windows: Vec<(i64, Has)>,
     layers: Vec<(i64, Layer)>,
-    /// The patch, if it is there, with the picture on it.
-    patches: Vec<(i64, Option<Has>)>,
+    patches: Vec<(i64, Cover)>,
     /// Refreshes in which nothing was on the screen.
     hidden: Vec<(i64, i64)>,
     /// Refreshes up to which the app itself made the group jump, or nothing was on the screen.
@@ -89,7 +92,7 @@ impl World {
         store.set(G, prop::OFFSET, Vec2::ZERO);
         store.set(OTHER, prop::OFFSET, Vec2::ZERO);
         store.tick_at(0.0);
-        Self { store, away: Away::default(), k: 1, last: 0.0, running: false, windows: vec![(0, Some((0.0, 0.0)))], layers: vec![(0, Layer::Gone)], patches: vec![(0, None)], hidden: Vec::new(), excused: Vec::new(), turned: Vec::new(), thrown: Vec::new(), lifts: 0, stays: 0, lag, after, goal: 0.0, asked: None, back: None }
+        Self { store, away: Away::default(), k: 1, last: 0.0, running: false, windows: vec![(0, Some((0.0, 0.0)))], layers: vec![(0, Layer::Gone)], patches: vec![(0, Cover::Bare)], hidden: Vec::new(), excused: Vec::new(), turned: Vec::new(), thrown: Vec::new(), lifts: 0, stays: 0, lag, after, goal: 0.0, asked: None, back: None }
     }
 
     fn has(&self) -> Has {
@@ -121,15 +124,17 @@ impl World {
                     self.layers.push((on, Layer::Runs { on: played }));
                 }
                 Effect::Hide => self.layers.push((on, Layer::Gone)),
-                Effect::Patch => self.patches.push((on, Some(has))),
-                Effect::Bare => self.patches.push((on, None)),
+                Effect::Under => self.patches.push((on, Cover::Under(has))),
+                Effect::Over(at) => self.patches.push((on, Cover::Over(has, at))),
+                Effect::Bare => self.patches.push((on, Cover::Bare)),
                 Effect::Stays(_) => self.stays += 1,
                 Effect::Prepare(_) | Effect::Whole => {}
             }
         }
     }
 
-    /// One frame of the app, for refresh `k`, seen at `k + 1` when it takes no time.
+    /// One frame of the app, begun at refresh `k`. When it takes no time, what it changes about layers is
+    /// seen at `k + 1`, and its picture then or one later.
     fn frame(&mut self, t: Turn) {
         let begin = self.k as f64 * P;
         if self.back.is_some_and(|r| r < self.k) { self.back = None; let e = self.away.step(Event::Shown); self.effects(e, self.k + 1, None); }
@@ -145,14 +150,15 @@ impl World {
         if t.fault == Fault::GiveBack { let e = self.away.step(Event::GiveBack(Home::Window)); self.effects(e, self.k + 1, None); }
         if t.between { self.act(t.act); }
         let step = split(begin - self.last, self.running);
-        let due = AHEAD + begin + P;
+        // The refresh its picture is for.
+        let due = AHEAD + begin + P * (1 + self.lag) as f64;
         let ahead = due - (self.store.now() + step.total());
         self.away.before_step(&mut self.store, prop::OFFSET, ahead, due - step.dt);
         self.store.set_time(self.store.now() + step.catch_up);
         if !t.between { self.act(t.act); }
         self.store.tick_at(self.store.now() + step.dt);
         let now = begin + t.slow * P;
-        let seen = AHEAD + (begin + P).max(now + if t.slow < 1.0 { 0.0 } else { P }) + self.after * P;
+        let seen = due.max(AHEAD + now + if t.slow < 1.0 { 0.0 } else { P }) + self.after * P;
         let may = if t.fault == Fault::Covered { Err(Home::Covered) } else { Ok(()) };
         let group = (self.store.path(G, prop::OFFSET, 0.0) != Err(rune_motion::NoPath::Still)).then_some((G, may));
         let others = self.store.path(OTHER, prop::OFFSET, 0.0) != Err(rune_motion::NoPath::Still);
@@ -166,7 +172,7 @@ impl World {
         let forced = self.asked.is_some_and(|at| seen - at >= PATIENCE - 1e-9);
         let has = self.has().filter(|_| self.away.left_out().is_none());
         // The first refresh after the app is done with it.
-        let on = if t.slow < 1.0 { self.k + 1 } else { (now / P).floor() as i64 + 1 };
+        let on = if t.slow < 1.0 { self.k + 1 } else { (now / P + 1e-6).floor() as i64 + 1 };
         let ok = t.fault != Fault::NotPresented;
         // The GPU may need longer than the app knows.
         let there = on + self.lag + i64::from(t.fault == Fault::Late);
@@ -206,8 +212,14 @@ impl World {
             for (on, is) in of { all.iter_mut().skip(*on as usize).for_each(|r| *r = *is); }
             all
         }
-        let (windows, layers, patches) = (last(&self.windows, self.k), last(&self.layers, self.k), last(&self.patches, self.k));
-        let picture = |r: i64| patches[r as usize].unwrap_or(windows[r as usize]);
+        let (windows, layers) = (last(&self.windows, self.k), last(&self.layers, self.k));
+        // The patch on the screen at refresh `r`. One whose time hasn't come leaves the one before it.
+        let patch = |r: i64| self.patches.iter().take_while(|(on, _)| *on <= r).fold(Cover::Bare, |was, (_, is)| match is {
+            Cover::Over(_, at) if AHEAD + r as f64 * P < *at => was,
+            is => *is,
+        });
+        // What the window's own place shows, and whether the group's layer is over it.
+        let picture = |r: i64| match patch(r) { Cover::Bare => (windows[r as usize], true), Cover::Under(has) => (has, true), Cover::Over(has, _) => (has, false) };
         let among = |of: &[(i64, i64)], r: i64| of.iter().any(|(a, b)| (*a..=*b).contains(&r));
         let excused = |r: i64| among(&self.excused, r);
         let was_at = std::cell::Cell::new(0.0);
@@ -219,17 +231,18 @@ impl World {
         // Where the screen has it at refresh `r`, how far it could go in one refresh, and if a layer shows it.
         let look = |r: i64| -> Result<(f32, f32, bool), String> {
             let s = AHEAD + r as f64 * P;
-            match (picture(r), layers[r as usize]) {
-                (Some((y, speed)), Layer::Gone) => Ok((y, speed * (1.0 + self.after) as f32 + 0.6, false)),
-                (None, Layer::Runs { on }) => {
+            let (shown, over) = picture(r);
+            match (shown, layers[r as usize]) {
+                (Some((y, speed)), layer) if !over || matches!(layer, Layer::Gone) => Ok((y, speed * (1.0 + self.after) as f32 + 0.6, false)),
+                (None, Layer::Runs { on }) if over => {
                     // At a turn both ways count: one of them moves it up to the turn, the other after it.
                     let speed = (0..=32).map(|i| s - P + f64::from(i) * P / 16.0).map(|t| on.on(t).velocity(t).y.abs()).fold(0.0, f32::max);
                     // Frames that are all a little late have it go a little further between two of them.
                     Ok((y(&on, s), speed * (P * (1.0 + self.after)) as f32 + 0.6, true))
                 }
                 _ if among(&self.hidden, r) => Ok((was_at.get(), 0.0, false)),
-                (Some(_), Layer::Runs { .. }) => Err(format!("refresh {r}: shown twice")),
-                (None, Layer::Gone) => Err(format!("refresh {r}: not shown")),
+                (Some(_), _) => Err(format!("refresh {r}: shown twice")),
+                (None, _) => Err(format!("refresh {r}: not shown")),
             }
         };
         let mut was = look(0)?;
@@ -246,7 +259,7 @@ impl World {
                 match self.away.seen(m) {
                     Seen::At(G, at) if (at.y - now.0).abs() <= now.1 + look(r + 1).map_or(0.0, |n| n.1) + 0.6 => {}
                     // The app has painted it there itself, in a picture that is a refresh late.
-                    Seen::AsPainted if picture(r + 1).is_some_and(|(at, _)| (at - now.0).abs() <= now.1 + 0.6 + turn(r).max(turn(r + 1))) => {}
+                    Seen::AsPainted if picture(r + 1).0.is_some_and(|(at, _)| (at - now.0).abs() <= now.1 + 0.6 + turn(r).max(turn(r + 1))) => {}
                     other => return Err(format!("input at refresh {r}: the screen has {:.2}, input finds {other:?}", now.0)),
                 }
             }
@@ -266,7 +279,7 @@ impl World {
         w.k -= 1;
         w.check()?;
         let rest = w.store.target(G, prop::OFFSET).unwrap().y;
-        if w.away.leg().is_some() || w.away.left_out().is_some() || !matches!(w.layers.last(), Some((_, Layer::Gone))) || w.patches.last().unwrap().1.is_some() { return Err("still away after everything has come to rest".into()); }
+        if w.away.leg().is_some() || w.away.left_out().is_some() || !matches!(w.layers.last(), Some((_, Layer::Gone))) || !matches!(w.patches.last().unwrap().1, Cover::Bare) { return Err("still away after everything has come to rest".into()); }
         if rest != w.goal { return Err(format!("rests at {rest}, was sent to {}", w.goal)); }
         if w.windows.last().unwrap().1.map(|h| h.0) != Some(rest) { return Err(format!("rests at {:?}, not {rest}", w.windows.last())); }
         Ok(w)
@@ -347,7 +360,8 @@ fn a_plain_move_goes_away_on_its_first_frame_and_comes_back_when_it_ends() {
     assert_eq!(w.layers[1].0, 3, "with the frame that starts it");
     let Layer::Runs { on } = w.layers[1].1 else { panic!() };
     let back = AHEAD + w.layers[2].0 as f64 * P;
-    assert!(back >= on.path().end() && back < on.path().end() + 3.0 * P, "back at {back}, ended at {}", on.path().end());
+    // Under the patch, until the window's own picture is there.
+    assert!(back >= on.path().end() && back < on.path().end() + 5.0 * P, "back at {back}, ended at {}", on.path().end());
 }
 
 #[test]
@@ -413,7 +427,7 @@ fn input_from_before_more_turns_than_it_remembers_finds_nothing_rather_than_a_gu
 
 #[test]
 fn a_group_that_has_to_come_home_does_so_though_no_frame_is_on_time() {
-    for (after, slow, frames) in [(0.25, 0.0, 1), (0.0, 1.3, 1), (0.0, 2.6, 6)] {
+    for (after, slow, frames) in [(0.25, 0.0, 1), (0.0, 1.3, 1), (0.0, 4.2, 5)] {
         let mut w = World::new((1, after));
         w.frame(QUIET);
         w.frame(turn(Act::To(180.0), 0.0, Fault::No));
@@ -435,4 +449,9 @@ fn a_movement_that_stays_with_the_window_counts_once() {
         counted += std::mem::take(&mut w.stays);
     }
     assert_eq!((counted, w.lifts), (1, 0));
+}
+
+#[test]
+fn a_turn_whose_frame_was_dropped_is_made_with_the_next() {
+    must(&[turn(Act::To(-60.0), 0.0, Fault::No), turn(Act::Nothing, 40.0, Fault::No), turn(Act::To(180.0), 40.0, Fault::No), turn(Act::To(-60.0), 0.0, Fault::NotPresented)]);
 }
