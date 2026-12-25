@@ -20,7 +20,7 @@
 //! however long the app is busy in between.
 
 use rune_core::machine::Effects;
-use rune_motion::{AnimationStore, NoPath, NodeId, Path, Prop, Vec2};
+use rune_motion::{Mover, NoPath, NodeId, Path, Pose, Scene};
 
 /// Why a group stays with the window, or goes back to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,18 +50,19 @@ pub enum Home {
     Failed,
 }
 
-/// A group on its way: which, and where it is when, on the screen's clock.
+/// A group on its way: which, by what, and how it is shown when, on the screen's clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Leg {
     pub id: NodeId,
+    pub by: Mover,
     pub path: Path,
 }
 
 /// What moves in the frame just stepped.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motion {
-    /// Nothing. Where a group that is away, or in the patch, is at rest.
-    Still(Option<Vec2>),
+    /// Nothing. How a group that is away, or in the patch, is shown at rest.
+    Still(Option<Pose>),
     /// A group, on its path as if the frame were seen when it was meant to be, and whether the system
     /// may move it. While a group is away and on a path, this is that group, whatever else moves.
     One(Leg, Result<(), Home>),
@@ -143,7 +144,7 @@ enum State {
     /// The frame under way turns it.
     Turning { from: Leg, to: Leg, track: Path, back: Back, at: f64 },
     /// The frame under way has it again, at rest in this place if at all.
-    Landing { from: Leg, track: Path, owed: Option<Path>, at: f64, rests: Option<Vec2> },
+    Landing { from: Leg, track: Path, owed: Option<Path>, at: f64, rests: Option<Pose> },
 }
 
 /// Where something was on the screen.
@@ -151,7 +152,7 @@ enum State {
 pub enum Seen {
     /// Where the app's last frame has it.
     AsPainted,
-    At(NodeId, Vec2),
+    At(NodeId, Mover, Pose),
     /// It was elsewhere then, and nobody knows where any more.
     Unknown,
 }
@@ -171,17 +172,15 @@ impl Played {
     pub fn turn(&mut self, to: Path, at: f64) { *self = Self { before: Some((at, self.path)), path: to }; }
     /// The path it is on at `t`.
     pub fn on(&self, t: f64) -> &Path { self.before.as_ref().filter(|(until, _)| t < *until).map_or(&self.path, |(_, path)| path) }
-    pub fn at(&self, t: f64) -> Vec2 { self.on(t).at(t) }
+    pub fn pose(&self, t: f64) -> Pose { self.on(t).pose(t) }
 }
-
-fn close(a: Vec2, b: Vec2) -> bool { (a.x - b.x).abs() < CLOSE && (a.y - b.y).abs() < CLOSE }
 
 /// Where the store has an away group going. It may have it at its goal already when the screen doesn't:
 /// it was behind and took a turn for one that leads nowhere, or ran on with a turn the screen still
 /// `owes`.
-fn read(store: &AnimationStore, prop: Prop<Vec2>, leg: &Leg, ahead: f64, owes: bool) -> Result<Path, NoPath> {
-    store.path(leg.id, prop, ahead).or_else(|none| {
-        store.arrived(leg.id, prop).filter(|p| none == NoPath::Still && (owes || p.target() != leg.path.target())).ok_or(none)
+fn read(scene: &Scene, leg: &Leg, ahead: f64, owes: bool) -> Result<Path, NoPath> {
+    scene.path(leg.id, leg.by, ahead).or_else(|none| {
+        scene.arrived(leg.id, leg.by).filter(|p| none == NoPath::Still && (owes || p.target() != leg.path.target())).ok_or(none)
     })
 }
 
@@ -189,8 +188,9 @@ fn read(store: &AnimationStore, prop: Prop<Vec2>, leg: &Leg, ahead: f64, owes: b
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Patch {
     id: NodeId,
-    /// Where the picture has the group at rest. None while it is away or on its way.
-    rests: Option<Vec2>,
+    by: Mover,
+    /// How the picture has the group at rest. None while it is away or on its way.
+    rests: Option<Pose>,
 }
 
 /// One window's group that may go away.
@@ -249,23 +249,25 @@ impl Away {
     /// What moves in the frame just stepped, for [`Event::Frame`]. `group` is the one that moves, if
     /// just one does and it is a scope of its own, and whether the system may move it; `others` whether
     /// anything else moves.
-    pub fn motion(&self, store: &AnimationStore, prop: Prop<Vec2>, group: Option<(NodeId, Result<(), Home>)>, others: bool) -> Motion {
+    pub fn motion(&self, scene: &Scene, group: Option<(NodeId, Mover, Result<(), Home>)>, others: bool) -> Motion {
         let away = match &self.state {
             State::Away { leg, owed, .. } => Some((leg, owed.is_some())),
             _ => None,
         };
-        let id = away.map(|(leg, _)| leg.id).or(group.map(|(id, _)| id));
-        let may = if others { Err(Home::OtherMotion) } else { group.filter(|g| Some(g.0) == id).map_or(Ok(()), |g| g.1) };
-        let path = match (away, id) {
-            (Some((leg, owes)), _) => read(store, prop, leg, self.ahead, owes),
-            (None, Some(id)) => store.path(id, prop, self.ahead),
+        let which = away.map(|(leg, _)| (leg.id, leg.by)).or(group.map(|(id, by, _)| (id, by)));
+        let may = if others { Err(Home::OtherMotion) } else { group.filter(|g| Some((g.0, g.1)) == which).map_or(Ok(()), |g| g.2) };
+        let path = match (away, which) {
+            (Some((leg, owes)), _) => read(scene, leg, self.ahead, owes),
+            (None, Some((id, by))) => scene.path(id, by, self.ahead),
             (None, None) => Err(NoPath::Still),
         };
-        match (path, id) {
-            (Ok(path), Some(id)) => Motion::One(Leg { id, path }, may),
+        match (path, which) {
+            (Ok(path), Some((id, by))) => Motion::One(Leg { id, by, path }, may),
             (Err(NoPath::NotASpring), _) => Motion::Other(Home::NotASpring),
-            _ if others => Motion::Other(Home::OtherMotion),
-            _ => Motion::Still(away.map(|(leg, _)| leg.id).or(self.patch.map(|p| p.id)).and_then(|id| store.get(id, prop))),
+            (Err(NoPath::Looks), _) => Motion::Other(Home::Kind),
+            // What came in or went out has nothing more to do with what else moves.
+            _ if others && away.is_none_or(|(leg, _)| leg.by == Mover::Offset) => Motion::Other(Home::OtherMotion),
+            _ => Motion::Still(away.map(|(leg, _)| (leg.id, leg.by)).or(self.patch.map(|p| (p.id, p.by))).and_then(|(id, by)| scene.pose(id, by))),
         }
     }
 
@@ -276,14 +278,14 @@ impl Away {
     /// screen's clock, motion that starts with this frame starts. A turn the app has made since the
     /// last frame, or one whose frame was dropped, starts then too: from where the screen has the
     /// group, not from where the store has run on to unseen.
-    pub fn before_step(&mut self, store: &mut AnimationStore, prop: Prop<Vec2>, ahead: f64, first: f64) {
+    pub fn before_step(&mut self, scene: &mut Scene, ahead: f64, first: f64) {
         if let State::Away { leg, track, owed, .. } = &mut self.state {
             // Nothing to put on another clock: what it does next is read on the new one.
-            let Ok(now) = read(store, prop, leg, self.ahead, owed.is_some()) else { self.ahead = ahead; return };
+            let Ok(now) = read(scene, leg, self.ahead, owed.is_some()) else { self.ahead = ahead; return };
             if !now.same_motion(track) { *owed = Some(leg.path.turned(&now, track, first)); }
             else if let Some(to) = owed { *owed = Some(leg.path.turned(to, &leg.path, first)); }
             let goes = owed.unwrap_or(leg.path);
-            if !store.follow(leg.id, prop, &goes, ahead) { return; }
+            if !scene.follow(leg.id, leg.by, &goes, ahead) { return; }
             *track = goes;
         }
         self.ahead = ahead;
@@ -291,15 +293,15 @@ impl Away {
 
     /// After [`Event::Presented`]: has the store go along a turn the way the screen does, so that what
     /// the app does before the next frame starts from there.
-    pub fn after_present(&mut self, store: &mut AnimationStore, prop: Prop<Vec2>) {
-        if let State::Away { leg, track, owed: None, .. } = &mut self.state && store.follow(leg.id, prop, &leg.path, self.ahead) { *track = leg.path; }
+    pub fn after_present(&mut self, scene: &mut Scene) {
+        if let State::Away { leg, track, owed: None, .. } = &mut self.state && scene.follow(leg.id, leg.by, &leg.path, self.ahead) { *track = leg.path; }
     }
 
     /// Where the screen had the group at `at`.
     pub fn seen(&self, at: f64) -> Seen {
         if at < self.forgotten { return Seen::Unknown; }
         let then = self.past.iter().find(|(until, _)| at < *until).map_or_else(|| self.leg(), |(_, leg)| *leg);
-        then.map_or(Seen::AsPainted, |leg| Seen::At(leg.id, leg.path.at(at)))
+        then.map_or(Seen::AsPainted, |leg| Seen::At(leg.id, leg.by, leg.path.pose(at)))
     }
 
     /// Forgets what the screen showed before `at`: no input is that old any more.
@@ -361,7 +363,7 @@ impl Away {
                 let rested = self.state == State::Rest;
                 self.redo = self.patch.and_then(|patch| {
                     let rests = if let Motion::Still(at) = motion { at } else { None };
-                    let same = rests.zip(patch.rests).is_some_and(|(a, b)| close(a, b));
+                    let same = rests.zip(patch.rests).is_some_and(|(a, b)| a.close(&b));
                     (!same).then_some(Patch { rests, ..patch })
                 });
                 self.state = match motion {
@@ -380,8 +382,17 @@ impl Away {
             }
             State::Away { leg, track, owed, back } => {
                 let (now, may) = match motion {
-                    Motion::One(now, may) if now.id == leg.id => (now.path, may),
+                    Motion::One(now, may) if (now.id, now.by) == (leg.id, leg.by) => (now.path, may),
                     // At its end, or put somewhere by the app: that is where it is now.
+                    // What came in or went out is where it goes, or gone, as far as the app can tell. The
+                    // screen may be behind, for the app stood still, and has to see it get there.
+                    Motion::Still(rests) if leg.by == Mover::Presence && (leg.path.arrives() != rests.is_some() || leg.path.end() > seen) => {
+                        if leg.path.arrives() != rests.is_some() {
+                            let path = leg.path.goes(rests.is_some(), seen);
+                            self.state = State::Turning { from: leg, to: Leg { path, ..leg }, track: path, back: None, at: seen };
+                        }
+                        return Effects::none();
+                    }
                     Motion::Still(rests) => { self.state = State::Landing { from: leg, track, owed, at: seen, rests }; return Effects::none(); }
                     Motion::One(..) => { self.state = State::Landing { from: leg, track, owed, at: seen, rests: None }; return Effects::none(); }
                     Motion::Other(why) => { self.why = Some(why); self.state = State::Landing { from: leg, track, owed, at: seen, rests: None }; return Effects::one(Effect::Stays(why)); }
@@ -398,9 +409,8 @@ impl Away {
                     // a frame that is missed. In an app whose every frame is later than that it jumps, as
                     // anything does there that the window moves.
                     let late = seen - due;
-                    let (there, here) = (now.at(due), to.path.at(seen));
-                    let speed = [due, seen].map(|t| to.path.velocity(t)).map(|v| v.x.hypot(v.y)).into_iter().fold(0.0, f32::max);
-                    let same = (there.x - here.x).hypot(there.y - here.y) <= speed * late as f32 + CLOSE;
+                    let speed = to.path.speed(due).max(to.path.speed(seen));
+                    let same = now.pose(due).apart(&to.path.pose(seen)) <= speed * late as f32 + CLOSE;
                     if (same && late <= 2.0 * period) || seen >= by {
                         self.state = State::Landing { from: leg, track, owed, at: seen, rests: None };
                         return Effects::one(Effect::Stays(*why));
@@ -419,7 +429,7 @@ impl Away {
             State::Lifting { leg, ready: true } if ok => {
                 self.was(leg.path.start(), None);
                 self.why = None;
-                self.patch = Some(Patch { id: leg.id, rests: None });
+                self.patch = Some(Patch { id: leg.id, by: leg.by, rests: None });
                 self.state = State::Away { leg, track: leg.path, owed: None, back: None };
                 Effects::two(Effect::Under, Effect::Show(leg))
             }
@@ -432,7 +442,7 @@ impl Away {
             State::Turning { from, to, track, back, .. } => { self.state = State::Away { leg: from, track, owed: Some(to.path), back }; Effects::none() }
             State::Landing { from, at, rests, .. } if ok => {
                 self.was(at, Some(from));
-                self.patch = Some(Patch { id: from.id, rests });
+                self.patch = Some(Patch { id: from.id, by: from.by, rests });
                 self.state = if rests.is_some() { State::Rest } else { State::Moves };
                 Effects::one(Effect::Over(at - 0.5 * self.period))
             }

@@ -7,7 +7,7 @@
 use crate::curve::Curve;
 use crate::layer::{Eps, Kind, Layer};
 use crate::props::{NodeId, Prop};
-use crate::scene::phase::{FX_ID, Fx, lerp_fx_split};
+use crate::scene::phase::{FX_ID, Fx, comes_from, leaves_from, lerp_fx_split, unplayed};
 use crate::spring::Spring;
 use crate::store::AnimationStore;
 use crate::value::Vec2;
@@ -56,6 +56,15 @@ pub struct Pose {
 
 impl Pose {
     pub const REST: Pose = Pose { offset: Vec2::ZERO, opacity: 1.0, scale: 1.0 };
+
+    /// Whether nobody can tell it from `other`: less than half a point apart, and hardly fainter or
+    /// smaller.
+    pub fn close(&self, other: &Pose) -> bool {
+        self.apart(other) < CLOSE && (self.opacity - other.opacity).abs() < 0.02 && (self.scale - other.scale).abs() < 0.002
+    }
+
+    /// How far its place is from `other`'s, in points.
+    pub fn apart(&self, other: &Pose) -> f32 { (self.offset.x - other.offset.x).hypot(self.offset.y - other.offset.y) }
 }
 
 /// What a path's two axes say.
@@ -84,12 +93,19 @@ impl Path {
     pub(crate) fn presence(lanes: [Lane; 2], eps: Eps, (at0, at1): (Fx, Fx), size: Vec2, reduced: bool) -> Result<Self, NoPath> {
         let only_fades = |fx: Fx| { let mut out = FX_ID; out[0] = fx[0]; out };
         let (at0, at1) = if reduced { (only_fades(at0), only_fades(at1)) } else { (at0, at1) };
-        // Blur, reveal and drawing.
-        if [at0, at1].iter().any(|fx| (6..9).any(|k| fx[k] != FX_ID[k])) { return Err(NoPath::Looks); }
+        // Blur, reveal and drawing, from here on: a look solved near its end can be far off in them where
+        // it never gets.
+        let [from, to] = [|l: &Lane| l.sample(l.layer.t0).0, |l: &Lane| l.target].map(|at| lerp_fx_split(&at0, &at1, at(&lanes[0]), at(&lanes[1])));
+        if [from, to].iter().any(|fx| (6..9).any(|k| (fx[k] - FX_ID[k]).abs() > 1e-2)) { return Err(NoPath::Looks); }
+        let plain = |mut fx: Fx| { fx[6..9].copy_from_slice(&FX_ID[6..9]); fx };
+        let (at0, at1) = (plain(at0), plain(at1));
         Ok(Self { lanes, eps, look: Look::Presence(at0, at1, size) })
     }
 
     pub(crate) fn lanes(&self) -> &[Lane; 2] { &self.lanes }
+
+    /// The looks it goes between, when it comes in or goes out.
+    pub(crate) fn between_looks(&self) -> Option<(Fx, Fx)> { if let Look::Presence(at0, at1, _) = self.look { Some((at0, at1)) } else { None } }
 
     /// How it looks when its axes have come to `at`.
     fn looks(&self, at: Vec2) -> Pose {
@@ -193,6 +209,18 @@ impl Path {
         out
     }
 
+    /// The way on from `at` to being there, or to being gone, on the same spring: for something whose own
+    /// motion is over, or that is gone itself, while the screen still has it on its way elsewhere.
+    #[must_use]
+    pub fn goes(&self, there: bool, at: f64) -> Self {
+        let mut next = *self;
+        for lane in &mut next.lanes { (lane.target, lane.layer) = (if there { 1.0 } else { 0.0 }, Layer::REST); }
+        self.turned(&next, self, at)
+    }
+
+    /// Whether it ends with something being there, rather than gone. An offset always does.
+    pub fn arrives(&self) -> bool { self.look == Look::Offset || self.lanes[0].target > 0.5 }
+
     /// Whether `other` is this motion, at this time or another.
     pub fn same_motion(&self, other: &Self) -> bool {
         self.look == other.look && self.lanes.iter().zip(&other.lanes).all(|(a, b)| {
@@ -203,11 +231,31 @@ impl Path {
     /// `next`, a motion that took over from `before` in the store, as the screen goes on with it when
     /// it has shown this one until `at`: from where this one is by then, at the speed it has by then.
     ///
-    /// If `next` was put somewhere or given a speed of its own, rather than going on from where
+    /// If an offset was put somewhere or given a speed of its own, rather than going on from where
     /// `before` was, it keeps those.
     #[must_use]
     pub fn turned(&self, next: &Self, before: &Self, at: f64) -> Self {
         let mut out = *next;
+        if let (Look::Presence(was0, was1, _), Look::Presence(at0, _, size)) = (&self.look, &next.look) {
+            // It goes on from the look it has then, also when the scene had it gone already and has it come
+            // in anew. The scene's own next motion does so from where the scene had it, this one from
+            // where the screen has it.
+            let (there, v) = (self.at(at), self.velocity(at));
+            let cur = lerp_fx_split(was0, was1, there.x, there.y);
+            let mut from = [(there.x, v.x), (there.y, v.y)];
+            out.look = if next.lanes[0].target > 0.5 {
+                // The scene has solved its own absent look for where it is itself.
+                Look::Presence(comes_from(&cur, cur, there.x, there.y), FX_ID, *size)
+            } else {
+                let (at0, at1) = leaves_from(&cur, *at0, there.x, there.y);
+                for axis in &mut from { if unplayed(axis.0) { *axis = (1.0, 0.0); } }
+                Look::Presence(at0, at1, *size)
+            };
+            for (lane, (x, v)) in out.lanes.iter_mut().zip(from) {
+                lane.layer = lane.spring.map_or(Layer::REST, |s| Layer::spring(s, at, x - lane.target, v, self.eps));
+            }
+            return out;
+        }
         for (k, lane) in out.lanes.iter_mut().enumerate() {
             let (shown, had) = (&self.lanes[k], &before.lanes[k]);
             let (x, v) = match lane.spring {

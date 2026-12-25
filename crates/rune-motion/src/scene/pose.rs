@@ -1,7 +1,7 @@
 //! The motion of a whole node as a [`Path`], and back.
 
 use super::Scene;
-use crate::path::{NoPath, Path};
+use crate::path::{NoPath, Path, Pose};
 use crate::props::{NodeId, Prop, prop};
 use crate::value::Vec2;
 
@@ -34,6 +34,14 @@ impl Scene {
         }
     }
 
+    /// How `by` has `id` shown now.
+    pub fn pose(&self, id: NodeId, by: Mover) -> Option<Pose> {
+        match by {
+            Mover::Offset => self.store.get(id, prop::OFFSET).map(|offset| Pose { offset, ..Pose::REST }),
+            Mover::Presence => self.presence_axes(id).ok().map(|p| p.pose(self.store.now())),
+        }
+    }
+
     /// Where a spring has brought `id`, now that it stands still: `None` when it moves or was put there.
     pub fn arrived(&self, id: NodeId, by: Mover) -> Option<Path> {
         match by {
@@ -43,7 +51,7 @@ impl Scene {
     }
 
     /// Has `id` go along `path`, as read by a clock `ahead` of the scene's: from now on the scene has it
-    /// where the path does. Says whether it did, which it doesn't once it was put somewhere or sent
+    /// where the path does, and going between the same looks. Says whether it did, which it doesn't once it was put somewhere or sent
     /// elsewhere.
     pub fn follow(&mut self, id: NodeId, by: Mover, path: &Path, ahead: f64) -> bool {
         match by {
@@ -52,8 +60,11 @@ impl Scene {
                 let path = path.later(-ahead);
                 let [there, shows] = *path.lanes();
                 let of = |p: Prop<f32>| p.id;
-                let both = self.slot(id).is_some_and(|i| self.presence_opacity_track(i).is_some());
-                self.store.set_spring_lanes(id, of(prop::PRESENCE), &[there]) && (!both || self.store.set_spring_lanes(id, of(prop::PRESENCE_OPACITY), &[shows]))
+                let (Some(i), Some((at0, at1))) = (self.slot(id), path.between_looks()) else { return false };
+                let both = self.presence_opacity_track(i).is_some();
+                self.set_presence_pair(i, at0, at1)
+                    && self.store.set_spring_lanes(id, of(prop::PRESENCE), &[there])
+                    && (!both || self.store.set_spring_lanes(id, of(prop::PRESENCE_OPACITY), &[shows]))
             }
         }
     }

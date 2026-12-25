@@ -68,3 +68,28 @@ fn what_a_path_cannot_say_has_none() {
     assert_eq!(s.path(N, Mover::Presence, 0.0), Err(crate::NoPath::Still));
     assert_eq!(s.arrived(N, Mover::Presence).map(|p| p.rest()), Some(Pose::REST));
 }
+
+#[test]
+fn a_turn_keeps_its_place_and_speed_however_late_it_is_made() {
+    // One that goes out another way than it came in keeps its place, and the speed the scene gives it.
+    for way in [Transition::scale(0.96), Transition::offset(0.0, 220.0), Transition::move_edge(Edge::Bottom)] {
+        for (first, late) in [(3, 0.0), (9, 0.0), (9, 0.05), (9, 0.4), (60, 0.15)] {
+            // It comes in; after some frames the app sends it out, and the screen hears of it `late`.
+            let mut s = scene(way);
+            let shown = s.path(N, Mover::Presence, 0.0).unwrap();
+            for _ in 0..first { step(&mut s); }
+            let before = s.path(N, Mover::Presence, 0.0).unwrap_or(shown);
+            s.remove(N);
+            step(&mut s);
+            let next = s.path(N, Mover::Presence, 0.0).expect("it goes out");
+            let at = s.store().now() + late;
+            let turned = shown.turned(&next, &before, at);
+            let (a, b) = (shown.pose(at), turned.pose(at));
+            assert!(a.close(&b), "{first} frames, {late} late: {a:?} and {b:?}");
+            let speed = |p: &crate::Path, from: f64| { let (a, b) = (p.pose(from), p.pose(from + 1e-3)); [(b.offset.x - a.offset.x) * 1e3, (b.offset.y - a.offset.y) * 1e3, (b.scale - a.scale) * 1e3] };
+            let (a, b) = (speed(&shown, at - 1e-3), speed(&turned, at));
+            assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 60.0), "{first} frames, {late} late: speed {a:?} and {b:?}");
+            assert!(!turned.arrives() && turned.rest().opacity < 1e-3);
+        }
+    }
+}

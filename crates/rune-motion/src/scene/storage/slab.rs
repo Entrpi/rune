@@ -153,6 +153,16 @@ impl Scene {
         }
     }
 
+    /// Has a node on its way in or out go between these looks. Says whether it is.
+    pub(in crate::scene) fn set_presence_pair(&mut self, i: usize, to0: phase::Fx, to1: phase::Fx) -> bool {
+        let PresenceSlot::Active(idx) = self.nodes[i].presence else { return false };
+        let mut is = *self.presences.get(idx);
+        let (Presence::Present { at0, at1 } | Presence::Entering { at0, at1 } | Presence::Exiting { at0, at1 }) = &mut is;
+        (*at0, *at1) = (to0, to1);
+        self.presences.set(idx, is);
+        true
+    }
+
     #[inline]
     pub(in crate::scene) fn sample_presence_fx(&self, i: usize, p_spatial: f32, p_fx: f32, reduced: bool) -> phase::Fx {
         match self.nodes[i].presence {
