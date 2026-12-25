@@ -240,6 +240,14 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         rigid::try_open_spatial_rigid_translate(self, i, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s)
     }
 
+    /// Whether what is painted now is for somebody else to show: as it will rest, wherever it is. So it may
+    /// scroll in there, for the place it has in the window doesn't matter to it.
+    #[inline]
+    fn in_taken_scope(&self) -> bool {
+        !self.paint.leaving.taken.is_empty()
+            && self.paint.spatial.active_rigid_sid().and_then(|sid| self.paint.spatial.entries.get(usize::from(sid))).is_some_and(|e| e.by_offset && self.paint.leaving.takes(e.node_id).is_some())
+    }
+
     #[inline]
     fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool) {
         let pre = if self.paint.spatial.pretagged.0 != 0 { Some(std::mem::take(&mut self.paint.spatial.pretagged)) } else { None };
@@ -815,6 +823,7 @@ fn non_spatial_scroll_mix(scrolls: &HashMap<NodeId, ScrollState>, entries: &[Spa
     fn close_spatial_scopes_for_node(&mut self, node_parent: Option<usize>, lifted: bool);
     fn disable_keep_for_spatial_retry(&mut self);
     fn spill_active_spatial(&mut self);
+    fn in_taken_scope(&self) -> bool;
     fn apply_spatial_sticky(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, sticky_y: Option<(StickyEdge, f32, bool)>, sticky_x: Option<(StickyEdge, f32)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, layers: &[(usize, usize, usize)]) -> f32;
     fn try_open_spatial_promoted_scope(&mut self, i: usize, p: &mut rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)], is_flight: bool, raised: bool, s: f32) -> bool;
     fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool);

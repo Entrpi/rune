@@ -140,7 +140,7 @@ pub(super) fn try_open(
     let mode = offset_scopes();
     if mode == OffsetScopes::Off || !rt.paint.spatial.frame_enabled || rt.paint.spatial.needs_retry { return false; }
     let id = rt.tree.node(i).id;
-    if rt.paint.leaving.takes(id) == Some(Mover::Presence) {
+    if let Some(taken) = rt.paint.leaving.takes(id).filter(|t| t.by == Mover::Presence) {
         let now = moved(&rt.scene, id, true);
         // Its own fade and size, or one around it, would be in the picture.
         let store = rt.scene.store();
@@ -148,9 +148,10 @@ pub(super) fn try_open(
         let was = *p;
         (p.opacity, p.phase) = (1.0, Phase::Present);
         p.transform = Transform { scale: Vec2::new(1.0, 1.0), ..p.transform };
-        if plain && open_cold(rt, i, id, (now, true, rt.paint.spatial.rigid.is_offset_promoted(id), mode), true, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s) {
-            rt.paint.leaving.finished = Some(id);
-            return true;
+        // What only fades others needs no scope, for it shows nothing.
+        if plain && (taken.veil || open_cold(rt, i, id, (now, true, rt.paint.spatial.rigid.is_offset_promoted(id), mode), true, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s)) {
+            rt.paint.leaving.finished.push(id);
+            return !taken.veil;
         }
         *p = was;
         return false;

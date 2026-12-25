@@ -1,27 +1,27 @@
-//! A window's moving group in the hands of macOS ([`rune_present::away`], `RUNE_CA_MOTION=1`): what
+//! A window's moving groups in the hands of macOS ([`rune_present::away`], `RUNE_CA_MOTION=1`): what
 //! the window tells the state machine about each frame, and what it does with the answers.
 
 use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 
 use rune_core::machine::Effects;
 use rune_motion::{Mover, NodeId, Pose, Vec2};
-use rune_present::away::{Away, Effect, Event, Home, Seen};
+use rune_present::away::{Away, Effect, Event, Home, Leg, Motion, Seen};
 use rune_runtime::runtime::paint::spatial::{at_time::GroupPlace, rigid::moves_groups};
 use rune_runtime::runtime::hooks::paint::moving;
-use rune_runtime::runtime::paint::leaving::Picture;
+use rune_runtime::runtime::paint::leaving::{Picture, Shows};
 
 use super::*;
 use crate::frame::present_time::metal::{Fate, when_shown};
 use crate::platform::macos::moving::{GroupLayers, LONGEST, Place, media_now};
 
-/// One window's moving group: who shows it, its picture, and the layers macOS moves.
+/// One window's moving groups: who shows them, their pictures, and the layers macOS moves.
 #[doc(hidden)] pub struct MovingGroup {
     away: Away,
     layers: GroupLayers,
-    /// Its picture in the frame under way.
-    picture: Option<Picture>,
-    /// What it showed when it was drawn for its layer.
-    content: u64,
+    /// What each shows in the frame under way, in the order they are painted.
+    pictures: Vec<(NodeId, Shows)>,
+    /// What each showed when it was drawn for its layer.
+    drawn: Vec<(NodeId, Shows)>,
     /// The window size and scale the layers were made for.
     made_for: ((u32, u32), f32),
     /// When a refresh of the screen is, and how long one takes.
@@ -30,6 +30,8 @@ use crate::platform::macos::moving::{GroupLayers, LONGEST, Place, media_now};
     fate: Arc<AtomicU8>,
     /// The window's own picture isn't what it showed last.
     whole: bool,
+    /// The frame under way was stepped after [`WindowFrame::moving_before_step`].
+    prepared: bool,
     /// How many movements stayed with the window or came back to it before their end, by [`Home`], how many
     /// went, and how much input was too old to place. Told at the end with `RUNE_MOTION_LOG`.
     stayed: Vec<(Home, u32)>,
@@ -50,24 +52,26 @@ fn media(at: Instant) -> f64 {
     media + at.saturating_duration_since(now).as_secs_f64() - now.saturating_duration_since(at).as_secs_f64()
 }
 
+/// The most that the groups may cover together, in windows: each pixel of it is four bytes.
+const MOST_COVERED: f64 = 2.5;
 /// Input is never older than this when it is handled: a window blocked for longer is as good as gone.
 const OLDEST_INPUT: f64 = 60.0;
 
 impl MovingGroup {
     #[doc(hidden)] pub fn new() -> Self {
         Self {
-            away: Away::default(), layers: GroupLayers::default(), picture: None, content: 0, made_for: ((0, 0), 0.0), refresh: (0.0, 0.0), fate: Arc::default(), whole: false,
+            away: Away::default(), layers: GroupLayers::default(), pictures: Vec::new(), drawn: Vec::new(), made_for: ((0, 0), 0.0), refresh: (0.0, 0.0), fate: Arc::default(), whole: false, prepared: false,
             stayed: Vec::new(), went: 0, too_old: Default::default(), log: rune_core::env::var_os("RUNE_MOTION_LOG").is_some(),
         }
     }
 
-    /// A group is away, or the frame under way changes that.
-    #[doc(hidden)] pub fn busy(&self) -> bool { self.away.leg().is_some() || self.away.changes() || self.away.patched() || self.whole }
+    /// Groups are away, or the frame under way changes that.
+    #[doc(hidden)] pub fn busy(&self) -> bool { self.away.is_away() || self.away.changes() || self.away.patched() || self.whole }
 
-    /// Another frame is needed: the window goes on making them while a group is away, for that is how it
-    /// learns where the app sends it, and one that was dropped has to be made again. Taking the patch
+    /// Another frame is needed: the window goes on making them while groups are away, for that is how it
+    /// learns where the app sends them, and one that was dropped has to be made again. Taking the patch
     /// away needs none.
-    #[doc(hidden)] pub fn wants_frame(&self) -> bool { self.away.leg().is_some() || self.whole }
+    #[doc(hidden)] pub fn wants_frame(&self) -> bool { self.away.is_away() || self.whole }
 
     /// The frame under way has to draw all of the window.
     #[doc(hidden)] pub fn needs_whole(&self) -> bool { self.whole || self.away.changes() }
@@ -100,8 +104,16 @@ impl MovingGroup {
         for e in effects {
             match e {
                 Effect::Prepare(_) => {}
-                Effect::Show(leg) => { self.went += 1; self.layers.show(&leg.path); self.note(format_args!("away until {:.3}", leg.path.end() * 1e3)); }
-                Effect::Turn { to, at, .. } => { self.layers.turn(&to.path, at); self.note(format_args!("turns at {:.3}, until {:.3}", at * 1e3, to.path.end() * 1e3)); }
+                Effect::Show(legs) => {
+                    self.went += 1;
+                    self.layers.show(&legs);
+                    self.note(format_args!("{} away until {:.3}", legs.len(), end(&legs) * 1e3));
+                }
+                Effect::Turn { from, to, at } => {
+                    let turned: Vec<Leg> = to.iter().zip(from.iter()).filter(|(to, from)| to != from).map(|(to, _)| *to).collect();
+                    self.layers.turn(&turned, at);
+                    self.note(format_args!("{} of {} turn at {:.3}, until {:.3}", turned.len(), to.len(), at * 1e3, end(&to) * 1e3));
+                }
                 Effect::Hide => { self.layers.hide(); self.note(format_args!("home, {:?}", self.away.why())); }
                 Effect::Stays(why) => {
                     match self.stayed.iter_mut().find(|(w, _)| *w == why) { Some((_, n)) => *n += 1, None => self.stayed.push((why, 1)) }
@@ -115,6 +127,12 @@ impl MovingGroup {
         }
     }
 
+    /// Tells the painter which are away.
+    fn tell(&self, rt: &mut crate::runtime::RuntimeCore) {
+        rt.paint.leaving.away.clear();
+        rt.paint.leaving.away.extend(self.away.legs().map(|leg| (leg.id, leg.by)));
+    }
+
     /// The window shows nothing any more, or has lost what drew it.
     #[doc(hidden)] pub fn drop_all(&mut self) {
         if !moves_groups() { return; }
@@ -123,9 +141,22 @@ impl MovingGroup {
         let effects = self.away.step(Event::Drop);
         self.act(effects);
         self.layers.drop_all();
-        self.picture = None;
+        self.pictures.clear();
+    }
+
+    /// Whether what a group shows is what it did when it was drawn for its layer.
+    fn as_drawn(&self, id: NodeId, shows: &Shows) -> bool {
+        let was = self.drawn.iter().find(|(other, _)| *other == id).map(|(_, was)| was);
+        match (was, shows) {
+            (_, Shows::Nothing) => true,
+            (Some(Shows::Picture(was)), Shows::Picture(now)) => (was.content, was.veil) == (now.content, now.veil),
+            (was, now) => was == Some(now),
+        }
     }
 }
+
+/// When the last of them is there.
+fn end(legs: &[Leg]) -> f64 { legs.iter().map(|leg| leg.path.end()).fold(f64::NEG_INFINITY, f64::max) }
 
 impl WindowFrame<'_> {
     /// Before the runtime steps: whether a group could go with this frame, and the store set to where
@@ -141,7 +172,7 @@ impl WindowFrame<'_> {
         // Of a frame that was given up.
         g.layers.drop_drawn();
         g.settle();
-        if g.away.leg().is_some() && (!offered || g.made_for != (size, scale)) { let e = g.away.step(Event::GiveBack(Home::Window)); g.act(e); }
+        if g.away.is_away() && (!offered || g.made_for != (size, scale)) { let e = g.away.step(Event::GiveBack(Home::Window)); g.act(e); }
         let rt = self.host.app.rt_mut();
         let step = crate::frame::clock::split(frame_time.saturating_duration_since(last).as_secs_f64(), rt.animating || compositing);
         let due = media(frame_time) + period;
@@ -149,7 +180,9 @@ impl WindowFrame<'_> {
         let ahead = due - (rt.scene.store().now() + step.total());
         g.away.before_step(&mut rt.scene, ahead, due - step.dt);
         g.away.forget(due - OLDEST_INPUT);
-        (rt.paint.leaving.offered, rt.paint.leaving.id) = (offered, g.away.leg().map(|leg| (leg.id, leg.by)));
+        g.prepared = true;
+        rt.paint.leaving.offered = offered;
+        g.tell(rt);
     }
 
     /// Whether this is an ordinary frame of a window that shows, drawn straight into its drawable.
@@ -163,7 +196,7 @@ impl WindowFrame<'_> {
             && matches!(l.config.format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb)
     }
 
-    /// After the step: what becomes of the group.
+    /// After the step: what becomes of the groups.
     pub(super) fn plan_moving(&mut self) {
         if !moves_groups() { return; }
         let frame_time = self.state.frame_time.unwrap_or_else(crate::time::now);
@@ -172,32 +205,35 @@ impl WindowFrame<'_> {
         let period = period(l);
         let g = &mut l.native.moving;
         let (due, now) = (media(frame_time) + period, media_now());
+        // Without that the store's clock says nothing about the screen's.
+        let prepared = std::mem::take(&mut g.prepared);
         // Work that ran past the refresh this frame was for is seen with a later one.
         let seen = due.max(now + period);
-        let leg = g.away.leg();
-        let found = moving(rt, leg.as_ref().map(|l| (l.id, l.by, &l.path)), due);
-        g.picture = found.group.as_ref().and_then(|(_, _, p)| p.ok());
+        let away: Vec<_> = g.away.legs().map(|leg| (leg.id, leg.by, leg.path)).collect();
+        let found = moving(rt, &away, due);
+        g.pictures = found.groups.iter().filter_map(|(id, _, shows)| shows.ok().map(|shows| (*id, shows))).collect();
         let too_long = |id: NodeId, by: Mover| rt.scene.path(id, by, 0.0).is_ok_and(|p| p.end() - rt.scene.store().now() > LONGEST);
-        let most = 1.5 * f64::from(l.config.width) * f64::from(l.config.height);
-        let group = found.group.map(|(id, by, p)| (id, by, match p {
-            Err(why) => Err(why),
-            Ok(p) if f64::from(p.crop[2] - p.crop[0]) * f64::from(p.crop[3] - p.crop[1]) > most => Err(Home::TooBig),
-            Ok(p) if leg.is_some() && p.content != g.content => Err(Home::Changes),
-            Ok(_) if too_long(id, by) => Err(Home::NotASpring),
-            Ok(_) if !rt.paint.leaving.offered => Err(Home::Window),
+        let area = |p: &Picture| f64::from(p.crop[2] - p.crop[0]) * f64::from(p.crop[3] - p.crop[1]);
+        let covers: f64 = g.pictures.iter().map(|(_, shows)| if let Shows::Picture(p) = shows { area(p) } else { 0.0 }).sum();
+        let may = found.groups.iter().try_for_each(|(id, by, shows)| match shows {
+            Err(why) => Err(*why),
+            Ok(shows) if !away.is_empty() && !g.as_drawn(*id, shows) => Err(Home::Changes),
+            Ok(_) if too_long(*id, *by) => Err(Home::NotASpring),
             Ok(_) => Ok(()),
-        }));
-        // Without a scope of its own the window can't leave it out: then it is home with this frame.
+        }).and(if covers > MOST_COVERED * f64::from(l.config.width) * f64::from(l.config.height) { Err(Home::TooBig) } else if !rt.paint.leaving.offered || !prepared { Err(Home::Window) } else { Ok(()) });
+        // Without a scope of its own the window can't leave one out: then all are home with this frame. One
+        // that shows nothing isn't in the window's picture anyway.
         let scoped = |id: NodeId| rt.paint.spatial.rigid.scopes.iter().any(|rs| rs.by_offset && rs.node_id == id);
-        // One that the app has gone already isn't in the window's picture anyway.
-        let lost = leg.is_some_and(|leg| !scoped(leg.id) && rt.scene.contains(leg.id));
-        let motion = if lost { rune_present::away::Motion::Other(Home::Changes) } else { g.away.motion(&rt.scene, group, found.others) };
+        let there = |id: NodeId| g.pictures.iter().any(|(other, shows)| *other == id && !matches!(shows, Shows::Picture(_)));
+        let lost = away.iter().any(|(id, ..)| !scoped(*id) && !there(*id));
+        let motion = if lost { Motion::Other(Home::Changes) } else { g.away.motion(&rt.scene, found.groups.iter().map(|(id, by, _)| (*id, *by)), may, found.others) };
         let effects = g.away.step(Event::Frame { motion, due, seen, period });
         g.act(effects);
-        // Painted as if it were there, for a layer to show it on its way. The window does so itself with
-        // this frame, so it is painted once more, as it is.
-        if let Some(id) = rt.paint.leaving.finished && g.away.left_out_with(id).is_none() && !rt.scene.pose(id, Mover::Presence).unwrap_or(Pose::REST).close(&Pose::REST) {
-            (rt.paint.leaving.offered, rt.paint.leaving.id) = (false, None);
+        // Painted as if they were there, for layers to show them on their way. The window does so itself
+        // with this frame, so it is painted once more, as it is.
+        if !g.away.may_leave_out() && rt.paint.leaving.finished.iter().any(|id| !rt.scene.pose(*id, Mover::Presence).unwrap_or(Pose::REST).close(&Pose::REST)) {
+            rt.paint.leaving.offered = false;
+            rt.paint.leaving.away.clear();
             rune_runtime::runtime::hooks::paint::build(rt);
         }
         if g.away.changes() { g.note(format_args!("changes hands or turns, due {:.3} seen {:.3}", due * 1e3, seen * 1e3)); }
@@ -239,29 +275,30 @@ fn period(l: &Win) -> f64 { l.native.pacing.as_ref().map_or(1.0 / 60.0, |p| p.hw
 }
 
 impl Host {
-    /// While the frame is encoded, before the window's own picture: draws a group that goes, and has
-    /// the window leave out one that is away.
+    /// While the frame is encoded, before the window's own picture: draws groups that go, and has the
+    /// window leave out those that are away.
     #[doc(hidden)] pub fn encode_moving(&mut self, encoder: &mut rune_gpu::CommandEncoder) {
         if !moves_groups() { return; }
         let scale = self.app.rt().env.scale;
         let (Some(l), Some((gpu, renderer))) = (self.win.as_mut(), self.gpu.as_mut()) else { return };
         let g = &mut l.native.moving;
-        if g.away.changes() && g.away.leg().is_none() && let Some(p) = g.picture {
-            // A clear pixel around it, for a soft edge between pixels.
-            let crop = [p.crop[0] - 1, p.crop[1] - 1, p.crop[2] + 1, p.crop[3] + 1];
-            let place = Place { crop, clip: p.clip, scale, anchor: p.anchor };
-            let ok = g.layers.draw(gpu, renderer, encoder, p.sid, place) && g.layers.make_patch(gpu, renderer, (l.config.width, l.config.height), f64::from(scale));
+        if g.away.hands_over() && !g.away.is_away() {
+            let ok = g.pictures.iter().all(|(id, shows)| {
+                let Shows::Picture(p) = shows else { return true };
+                // A clear pixel around it, for a soft edge between pixels.
+                let crop = [p.crop[0] - 1, p.crop[1] - 1, p.crop[2] + 1, p.crop[3] + 1];
+                g.layers.draw(gpu, renderer, encoder, (*id, p.veil), p.sid, Place { crop, clip: p.clip, scale, anchor: p.anchor })
+            }) && g.layers.make_patch(gpu, renderer, (l.config.width, l.config.height), f64::from(scale));
             let effects = g.away.step(Event::Ready(ok));
             g.act(effects);
             if !ok { g.layers.drop_drawn(); }
-            g.content = p.content;
+            g.drawn.clone_from(&g.pictures);
             g.made_for = ((l.config.width, l.config.height), l.window.scale_factor() as f32);
         } else if g.away.patches() {
-            // Without one the group is gone for a refresh, or there twice.
+            // Without one the groups are gone for a refresh, or there twice.
             if !g.layers.make_patch(gpu, renderer, (l.config.width, l.config.height), f64::from(scale)) { g.note(format_args!("no patch")); }
         }
-        let sid = g.away.left_out().and_then(|id| self.app.rt().paint.spatial.rigid.scopes.iter().find(|rs| rs.by_offset && rs.node_id == id).map(|rs| rs.sid));
-        renderer.core.leave_out(sid);
+        renderer.core.leave_out(g.pictures.iter().filter(|_| g.away.leaves_out()).filter_map(|(_, shows)| if let Shows::Picture(p) = shows { Some(p.sid) } else { None }));
         g.whole = false;
     }
 
@@ -272,7 +309,7 @@ impl Host {
         let g = &mut l.native.moving;
         let rt = self.app.rt_mut();
         g.away.after_present(&mut rt.scene);
-        rt.paint.leaving.id = g.away.leg().map(|leg| (leg.id, leg.by));
+        g.tell(rt);
     }
 
     /// Whenever the app wakes: see [`MovingGroup::settle`].
@@ -280,30 +317,31 @@ impl Host {
         if let Some(l) = self.win.as_mut().filter(|l| l.native.moving.away.patched()) && l.native.moving.settle() { l.request_redraw(); }
     }
 
-    /// Input was made at `at`: puts the group where the screen had it then, for everything that looks
+    /// Input was made at `at`: puts the groups where the screen had them then, for everything that looks
     /// up where things are. `None` when nobody knows any more where that was.
-    #[doc(hidden)] pub fn put_group(&mut self, at: Option<Instant>) -> Option<Option<(GroupPlace, Vec2)>> {
-        let Some(l) = self.win.as_ref().filter(|_| moves_groups()) else { return Some(None) };
-        let Some(at) = at else { return Some(None) };
+    #[doc(hidden)] pub fn put_groups(&mut self, at: Option<Instant>) -> Option<Vec<(GroupPlace, Vec2)>> {
+        let Some(l) = self.win.as_ref().filter(|_| moves_groups()) else { return Some(Vec::new()) };
+        let Some(at) = at else { return Some(Vec::new()) };
         match l.native.moving.away.seen(l.native.moving.refreshed(media(at))) {
-            Seen::AsPainted => Some(None),
-            Seen::At(id, by, pose) => {
-                let rt = self.app.rt();
+            Seen::AsPainted => Some(Vec::new()),
+            Seen::At(all) => {
+                let rt = self.app.rt_mut();
                 let scale = rt.env.scale;
-                // Its size isn't looked at yet: at most a few points at its edges, as it comes in.
-                let own = if by == Mover::Presence { rt.scene.pose(id, Mover::Offset).map_or(Vec2::ZERO, |p| p.offset) } else { Vec2::ZERO };
-                let place = Vec2::new(own.x + pose.offset.x, own.y + pose.offset.y);
-                Some(self.app.rt_mut().paint.spatial.put_group(id, place, scale).map(|was| (was, place)))
+                Some(all.into_iter().filter_map(|(id, by, pose)| {
+                    // Its size isn't looked at yet: at most a few points at its edges, as it comes in.
+                    let own = if by == Mover::Presence { rt.scene.pose(id, Mover::Offset).map_or(Vec2::ZERO, |p| p.offset) } else { Vec2::ZERO };
+                    let place = Vec2::new(own.x + pose.offset.x, own.y + pose.offset.y);
+                    rt.paint.spatial.put_group(id, place, scale).map(|was| (was, place))
+                }).collect())
             }
             Seen::Unknown => { let g = &l.native.moving; g.too_old.set(g.too_old.get() + 1); g.note(format_args!("input too old to place")); None }
         }
     }
 
-    /// Undoes [`Self::put_group`].
-    #[doc(hidden)] pub fn put_group_back(&mut self, was: Option<(GroupPlace, Vec2)>) {
-        let Some((was, put)) = was else { return };
+    /// Undoes [`Self::put_groups`].
+    #[doc(hidden)] pub fn put_groups_back(&mut self, was: Vec<(GroupPlace, Vec2)>) {
         let rt = self.app.rt_mut();
         let scale = rt.env.scale;
-        rt.paint.spatial.put_back(was, put, scale);
+        for (was, put) in was { rt.paint.spatial.put_back(was, put, scale); }
     }
 }

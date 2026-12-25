@@ -188,7 +188,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 );
             }
             if self.paint.spatial.has_open() {
-                if self.paint.spatial.active_rigid_sid().is_some() && (off_d_rest != [0.0; 2] || pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).in_scroll) {
+                if self.paint.spatial.active_rigid_sid().is_some() && (off_d_rest != [0.0; 2] || pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).in_scroll && !self.in_taken_scope()) {
                     self.paint.spatial.mark_active_rigid_spilled();
                     self.disable_keep_for_spatial_retry();
                 } else {
@@ -282,7 +282,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     rounded: &mut rounded, outer_fade,
                 });
                 if !did_open && nested_fade && self.paint.spatial.has_open() { self.spill_active_spatial(); }
-                if !did_open && self.paint.spatial.active_rigid_sid().is_some() { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); }
+                if !did_open && self.paint.spatial.active_rigid_sid().is_some() && !self.in_taken_scope() { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); }
                 opened_spatial |= did_open;
             }
             let (mut cover_offset, mut outer, pc_fade, pc_fade_origin) = {

@@ -1,8 +1,9 @@
-//! The layer macOS moves a group in ([`rune_present::away`], `RUNE_CA_MOTION=1`).
+//! The layers macOS moves groups in ([`rune_present::away`], `RUNE_CA_MOTION=1`).
 //!
-//! The group's picture is an `IOSurface` shown by a `CALayer`, inside another that clips it as the
+//! A group's picture is an `IOSurface` shown by a `CALayer`, inside another that clips it as the
 //! window did, above the window's `CAMetalLayer`. The layer plays the group's [`Path`] as a sampled
-//! animation, so it goes on by itself. It comes and goes in the same `CATransaction` as the window's
+//! animation, so it goes on by itself, and the one around it plays the fade of an element that only
+//! fades the group. It comes and goes in the same `CATransaction` as the window's
 //! own picture without or with the group. That doesn't bring the two to the screen together: what
 //! changes about a layer is there a refresh sooner than a drawable, whether the GPU is done with that
 //! or not (60 Hz, macOS 27.2). What changes about two layers is there together. So the window's picture
@@ -15,8 +16,8 @@
 
 use std::ffi::c_void;
 
-use rune_motion::{Path, Pose, Vec2};
-use rune_present::away::Played;
+use rune_motion::{NodeId, Path, Pose, Vec2};
+use rune_present::away::{Leg, Played};
 use rune_objc::core_graphics::CGColorSpace;
 use rune_objc::foundation::{NSArray, NSNumber};
 use rune_objc::io_surface::{IOSurfaceCreate, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth};
@@ -33,7 +34,7 @@ unsafe extern "C" {
 
 /// Above the window's picture (`1.0`), below what is always the system's (spinners, `1.5`).
 const Z: CGFloat = 1.25;
-/// Among our own layers, where the group's is at 0: a patch it leaves the window under, and one it comes
+/// Among our own layers, where the groups' are at 0: a patch it leaves the window under, and one it comes
 /// home with.
 const Z_UNDER: CGFloat = -1.0;
 const Z_OVER: CGFloat = 1.0;
@@ -71,12 +72,23 @@ impl Place {
 }
 
 /// A group's picture in its layers, which aren't on the screen until they are added to `host`.
-struct Drawn { host: Retained<AnyObject>, clip: Retained<AnyObject>, layer: Retained<AnyObject>, _surface: Surface, place: Place }
+struct Drawn {
+    id: NodeId,
+    /// What fades it from around it.
+    veil: Option<NodeId>,
+    host: Retained<AnyObject>,
+    clip: Retained<AnyObject>,
+    layer: Retained<AnyObject>,
+    _surface: Surface,
+    place: Place,
+}
 
 struct Shown {
     group: Drawn,
     /// The path as it is played: from and to whole pixels, as the window draws what rests.
     path: Played,
+    /// How its veil fades.
+    fade: Option<Played>,
 }
 
 /// The window's picture in a layer over the window, once it is added to `host`.
@@ -89,13 +101,14 @@ impl Patch {
     }
 }
 
-/// The layers of one window's moving group.
+/// The layers of one window's moving groups.
 pub(crate) struct GroupLayers {
     base: DotCycleLayers,
     /// For the frame under way.
-    drawn: Option<Drawn>,
+    drawn: Vec<Drawn>,
     next_patch: Option<Patch>,
-    shown: Option<Shown>,
+    /// In the order they were painted.
+    shown: Vec<Shown>,
     /// Each with the time it is seen from, oldest first. One whose time has come covers those before it.
     patches: Vec<(f64, Patch)>,
 }
@@ -104,7 +117,7 @@ pub(crate) struct GroupLayers {
 pub(crate) fn media_now() -> f64 { rune_objc::quartz_core::current_media_time() }
 
 impl Default for GroupLayers {
-    fn default() -> Self { Self { base: DotCycleLayers::new(Default::default()), drawn: None, next_patch: None, shown: None, patches: Vec::new() } }
+    fn default() -> Self { Self { base: DotCycleLayers::new(Default::default()), drawn: Vec::new(), next_patch: None, shown: Vec::new(), patches: Vec::new() } }
 }
 
 impl GroupLayers {
@@ -121,9 +134,11 @@ impl GroupLayers {
         }
     }
 
-    /// Draws scope `sid` of the prepared frame into a surface of its own, ahead of the frame, and has its
-    /// layers ready. So nothing can fail once the window has left it out.
-    pub(crate) fn draw(&mut self, gpu: &crate::render::Gpu, renderer: &crate::render::Renderer, encoder: &mut rune_gpu::CommandEncoder, sid: u16, place: Place) -> bool {
+    /// Draws scope `sid` of the prepared frame, that of `id` under a veil, into a surface of its own, ahead
+    /// of the frame, and has its layers ready. So nothing can fail once the window has left it out.
+    pub(crate) fn draw(
+        &mut self, gpu: &crate::render::Gpu, renderer: &crate::render::Renderer, encoder: &mut rune_gpu::CommandEncoder, (id, veil): (NodeId, Option<NodeId>), sid: u16, place: Place,
+    ) -> bool {
         let size = ((place.crop[2] - place.crop[0]).max(0) as u32, (place.crop[3] - place.crop[1]).max(0) as u32);
         if self.base.root_layer.is_none() || size.0 == 0 || size.1 == 0 { return false; }
         let Some(surface) = self.make(gpu, size, renderer.core.format()) else { return false };
@@ -146,7 +161,7 @@ impl GroupLayers {
             let (): () = msg_send![&*layer, setBounds: cg_rect([0.0, 0.0, c[2] - c[0], c[3] - c[1]])];
             let (): () = msg_send![&*layer, setContents: surface.raw.0];
             let (): () = msg_send![&*clip, addSublayer: layer.as_ptr()];
-            self.drawn = Some(Drawn { host, clip, layer, _surface: surface, place });
+            self.drawn.push(Drawn { id, veil, host, clip, layer, _surface: surface, place });
         }
         true
     }
@@ -221,37 +236,51 @@ impl GroupLayers {
     /// Takes every patch away. In the transaction that is open, or at once.
     pub(crate) fn bare(&mut self) { for (_, patch) in self.patches.drain(..) { patch.go(); } }
 
-    /// Shows what was last drawn, on `path`. In the transaction that is open.
-    pub(crate) fn show(&mut self, path: &Path) {
-        let Some(group) = self.drawn.take() else { return };
+    /// Shows what was last drawn, each group on its path. In the transaction that is open.
+    pub(crate) fn show(&mut self, legs: &[Leg]) {
         self.hide();
-        let on = |v| group.place.on_pixels(v);
-        let path = Played::new(path.between(on(path.at(path.start())), on(path.target())));
-        // SAFETY: live layers of our own on the main thread, inside an open transaction.
-        unsafe { let (): () = msg_send![&*group.host, addSublayer: group.clip.as_ptr()]; }
-        let shown = Shown { group, path };
-        play(&shown);
-        self.shown = Some(shown);
+        let path = |id: NodeId| legs.iter().find(|leg| leg.id == id).map(|leg| leg.path);
+        for group in self.drawn.drain(..) {
+            let Some(own) = path(group.id) else { continue };
+            let on = |v| group.place.on_pixels(v);
+            let own = Played::new(own.between(on(own.at(own.start())), on(own.target())));
+            // SAFETY: live layers of our own on the main thread, inside an open transaction.
+            unsafe { let (): () = msg_send![&*group.host, addSublayer: group.clip.as_ptr()]; }
+            let shown = Shown { path: own, fade: group.veil.and_then(path).map(Played::new), group };
+            shown.play();
+            shown.play_fade();
+            self.shown.push(shown);
+        }
     }
 
     /// What was drawn and isn't shown never will be.
-    pub(crate) fn drop_drawn(&mut self) { (self.drawn, self.next_patch) = (None, None); }
+    pub(crate) fn drop_drawn(&mut self) { self.drawn.clear();
+        self.next_patch = None; }
 
-    /// Goes on along `to` from `at` on.
-    pub(crate) fn turn(&mut self, to: &Path, at: f64) {
-        let Some(shown) = self.shown.as_mut() else { return };
-        shown.path.turn(to.between(shown.path.pose(at).offset, shown.group.place.on_pixels(to.target())), at);
+    /// Has these go on along their paths from `at` on.
+    pub(crate) fn turn(&mut self, legs: &[Leg], at: f64) {
         let mut tx = Transaction::begin();
-        play(shown);
+        for shown in &mut self.shown {
+            for Leg { id, path: to, .. } in legs {
+                if *id == shown.group.id {
+                    shown.path.turn(to.between(shown.path.pose(at).offset, shown.group.place.on_pixels(to.target())), at);
+                    shown.play();
+                }
+                if Some(*id) == shown.group.veil && let Some(fade) = &mut shown.fade {
+                    fade.turn(*to, at);
+                    shown.play_fade();
+                }
+            }
+        }
         tx.commit();
         // Before the app does anything else, which may take long.
         super::flush_present_transaction();
     }
 
-    /// Takes the layer away. In the transaction that is open, or at once.
+    /// Takes the groups' layers away. In the transaction that is open, or at once.
     pub(crate) fn hide(&mut self) {
-        // SAFETY: our own live layer, on the main thread.
-        if let Some(shown) = self.shown.take() { unsafe { let (): () = msg_send![&*shown.group.clip, removeFromSuperlayer]; } }
+        // SAFETY: our own live layers, on the main thread.
+        for shown in self.shown.drain(..) { unsafe { let (): () = msg_send![&*shown.group.clip, removeFromSuperlayer]; } }
     }
 
     /// The window or what drew it is gone.
@@ -311,44 +340,82 @@ fn make(gpu: &crate::render::Gpu, size: (u32, u32), format: rune_gpu::TextureFor
     Some(Surface { texture: texture.ok()?, raw: owned })
 }
 
-/// Has the layer go along its path, and until its last turn along the one before. So it makes no
-/// difference which refresh the change reaches the screen in.
-fn play(shown: &Shown) {
-    let path = shown.path.path();
+/// The most points in time a path is sampled at.
+const MOST: f64 = (LONGEST + 1.0) * RATE;
+
+/// Looks of a layer at even steps from a time on, the last of them at rest.
+struct Sampled<const N: usize> { begin: f64, looks: Vec<[f64; N]> }
+
+/// A path, and until its last turn the one before, so it makes no difference which refresh the change
+/// reaches the screen in.
+fn sample<const N: usize>(played: &Played, looks: impl Fn(Pose) -> [f64; N]) -> Sampled<N> {
+    let path = played.path();
     // From a little ago: the first refresh to see this may be earlier than the clock says now.
     let begin = media_now().min(path.start()) - 2.0 / RATE;
-    let steps = ((path.end() - begin) * RATE).ceil().clamp(1.0, (LONGEST + 1.0) * RATE) as usize;
-    let place = &shown.group.place;
-    let (c, about) = (place.crop.map(|v| f64::from(v) / f64::from(place.scale)), place.anchor.map(|v| f64::from(v) / f64::from(place.scale)));
-    // Where its upper left corner is, how much of it shows, and how large it is.
-    let looks = |p: Pose| {
-        let k = f64::from(p.scale);
-        [about[0] + (c[0] - about[0]) * k + f64::from(p.offset.x), about[1] + (c[1] - about[1]) * k + f64::from(p.offset.y), f64::from(p.opacity), k]
-    };
-    let places: Vec<[f64; 4]> = (0..=steps).map(|k| looks(if k == steps { path.rest() } else { shown.path.pose(begin + k as f64 / RATE) })).collect();
-    let last = places[steps];
-    // SAFETY: our own live layer and new objects on the main thread, inside an open transaction.
-    unsafe {
-        let (): () = msg_send![&*shown.group.layer, setPosition: CGPoint { x: last[0], y: last[1] }];
-        let (): () = msg_send![&*shown.group.layer, setOpacity: last[2] as f32];
-        let (): () = msg_send![&*shown.group.layer, setValue: NSNumber::new_f64(last[3]).as_ptr(), forKeyPath: NSString::from_str("transform.scale").as_objc_ptr()];
-        for (axis, key) in [(0, "position.x"), (1, "position.y"), (2, "opacity"), (3, "transform.scale")] {
+    let steps = ((path.end() - begin) * RATE).ceil().clamp(1.0, MOST) as usize;
+    Sampled { begin, looks: (0..=steps).map(|k| looks(if k == steps { path.rest() } else { played.pose(begin + k as f64 / RATE) })).collect() }
+}
+
+impl<const N: usize> Sampled<N> {
+    fn last(&self) -> [f64; N] { self.looks[self.looks.len() - 1] }
+
+    /// Has `layer` take these looks, what `keys` names of it. It is as in the last already.
+    ///
+    /// # Safety
+    /// A live layer of our own, on the main thread, inside an open transaction.
+    unsafe fn play(&self, layer: &AnyObject, keys: [&str; N]) {
+        for (axis, key) in keys.into_iter().enumerate() {
             let key = NSString::from_str(key);
-            if places.iter().all(|p| p[axis] == last[axis]) { let (): () = msg_send![&*shown.group.layer, removeAnimationForKey: key.as_objc_ptr()]; continue; }
-            let values: Vec<Retained<NSNumber>> = places.iter().map(|p| NSNumber::new_f64(p[axis])).collect();
-            let values: Vec<*const AnyObject> = values.iter().map(|n| n.as_ptr().cast_const().cast()).collect::<Vec<_>>();
-            let Some(class) = lookup_class(c"CAKeyframeAnimation") else { return };
-            let Some(anim) = Retained::retain_raw(msg_send![class, animationWithKeyPath: key.as_objc_ptr()]) else { return };
-            let anim: Retained<AnyObject> = anim;
-            let (): () = msg_send![&*anim, setValues: NSArray::from_ptrs(&values).as_ptr()];
-            let (): () = msg_send![&*anim, setDuration: steps as f64 / RATE];
-            let (): () = msg_send![&*anim, setBeginTime: begin];
-            let (): () = msg_send![&*anim, setRemovedOnCompletion: NO];
-            if !kCAAnimationLinear.is_null() { let (): () = msg_send![&*anim, setCalculationMode: kCAAnimationLinear]; }
-            if !kCAFillModeBoth.is_null() { let (): () = msg_send![&*anim, setFillMode: kCAFillModeBoth]; }
-            let range = crate::platform::promotion::FrameRateRange { minimum: 60.0, maximum: 240.0, preferred: 120.0 };
-            let (): () = msg_send![&*anim, setPreferredFrameRateRange: range];
-            let (): () = msg_send![&*shown.group.layer, addAnimation: anim.as_ptr(), forKey: key.as_objc_ptr()];
+            // SAFETY: as the caller says, and new objects.
+            unsafe {
+                if self.looks.iter().all(|p| p[axis] == self.last()[axis]) { let (): () = msg_send![layer, removeAnimationForKey: key.as_objc_ptr()]; continue; }
+                let values: Vec<Retained<NSNumber>> = self.looks.iter().map(|p| NSNumber::new_f64(p[axis])).collect();
+                let values: Vec<*const AnyObject> = values.iter().map(|n| n.as_ptr().cast_const().cast()).collect::<Vec<_>>();
+                let Some(class) = lookup_class(c"CAKeyframeAnimation") else { return };
+                let Some(anim) = Retained::retain_raw(msg_send![class, animationWithKeyPath: key.as_objc_ptr()]) else { return };
+                let anim: Retained<AnyObject> = anim;
+                let (): () = msg_send![&*anim, setValues: NSArray::from_ptrs(&values).as_ptr()];
+                let (): () = msg_send![&*anim, setDuration: (self.looks.len() - 1) as f64 / RATE];
+                let (): () = msg_send![&*anim, setBeginTime: self.begin];
+                let (): () = msg_send![&*anim, setRemovedOnCompletion: NO];
+                if !kCAAnimationLinear.is_null() { let (): () = msg_send![&*anim, setCalculationMode: kCAAnimationLinear]; }
+                if !kCAFillModeBoth.is_null() { let (): () = msg_send![&*anim, setFillMode: kCAFillModeBoth]; }
+                let range = crate::platform::promotion::FrameRateRange { minimum: 60.0, maximum: 240.0, preferred: 120.0 };
+                let (): () = msg_send![&*anim, setPreferredFrameRateRange: range];
+                let (): () = msg_send![layer, addAnimation: anim.as_ptr(), forKey: key.as_objc_ptr()];
+            }
+        }
+    }
+}
+
+impl Shown {
+    /// Has the layer go along its path.
+    fn play(&self) {
+        let place = &self.group.place;
+        let (c, about) = (place.crop.map(|v| f64::from(v) / f64::from(place.scale)), place.anchor.map(|v| f64::from(v) / f64::from(place.scale)));
+        // Where its upper left corner is, how much of it shows, and how large it is.
+        let all = sample(&self.path, |p| {
+            let k = f64::from(p.scale);
+            [about[0] + (c[0] - about[0]) * k + f64::from(p.offset.x), about[1] + (c[1] - about[1]) * k + f64::from(p.offset.y), f64::from(p.opacity), k]
+        });
+        let [x, y, opacity, scale] = all.last();
+        // SAFETY: our own live layer and a new object on the main thread, inside an open transaction.
+        unsafe {
+            let (): () = msg_send![&*self.group.layer, setPosition: CGPoint { x, y }];
+            let (): () = msg_send![&*self.group.layer, setOpacity: opacity as f32];
+            let (): () = msg_send![&*self.group.layer, setValue: NSNumber::new_f64(scale).as_ptr(), forKeyPath: NSString::from_str("transform.scale").as_objc_ptr()];
+            all.play(&self.group.layer, ["position.x", "position.y", "opacity", "transform.scale"]);
+        }
+    }
+
+    /// Has the layer around it fade as its veil does.
+    fn play_fade(&self) {
+        let Some(fade) = &self.fade else { return };
+        let all = sample(fade, |p| [f64::from(p.opacity)]);
+        // SAFETY: our own live layer, on the main thread, inside an open transaction.
+        unsafe {
+            let (): () = msg_send![&*self.group.clip, setOpacity: all.last()[0] as f32];
+            all.play(&self.group.clip, ["opacity"]);
         }
     }
 }

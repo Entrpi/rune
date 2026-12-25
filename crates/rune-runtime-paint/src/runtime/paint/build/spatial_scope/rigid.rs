@@ -65,7 +65,7 @@ fn resting_visual_eq(rp: &RigidChildPose, b: &PresentedVisualBits, transform: [u
 #[inline]
 pub(super) fn sync_rigid_frame(rt: &mut RuntimeCore) {
     crate::runtime::paint::leaving::choose(rt);
-    let leaves = rt.paint.leaving.id.or(rt.paint.leaving.next).is_some();
+    let leaves = !rt.paint.leaving.taken.is_empty();
     let sp = &mut rt.paint.spatial;
     let live_resize_x = sp.live_resize_x;
     sp.rigid.offset_motion = super::offset::offset_moved(&rt.scene) || leaves;
@@ -421,7 +421,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             }
         }
     }
-    let leaving = rt.paint.leaving;
+    let leaving = rt.paint.leaving.clone();
     let (wf, sf) = (f64::from(WOBBLE_PX), f64::from(s));
     let mut origins = pose::PresentedOriginStack::new();
     for rs in prev_scopes.iter() {
@@ -441,7 +441,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             && ((op.rect.w - rs.base_rect[2]) * s).abs() <= WOBBLE_PX && ((op.rect.h - rs.base_rect[3]) * s).abs() <= WOBBLE_PX)
         { continue; }
         let d = if rs.by_offset {
-            let Some(d) = super::offset::moved_only_by_offset(&rt.scene, rs, leaving.takes(rs.node_id) == Some(rune_motion::Mover::Presence), op.rect, s) else { continue; };
+            let Some(d) = super::offset::moved_only_by_offset(&rt.scene, rs, leaving.takes_presence(rs.node_id), op.rect, s) else { continue; };
             d
         } else {
             [f64::from(op.rect.x) - f64::from(rs.base_pos_pt[0]), f64::from(op.rect.y) - f64::from(rs.base_pos_pt[1])]

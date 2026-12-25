@@ -80,15 +80,15 @@ impl Host {
     ) {
         #[cfg(target_os = "macos")]
         if points_at(&event) && self.win.as_ref().is_some_and(|w| w.window.id() == id) {
-            // The system may have moved a group on since the last frame, or back then while the app was
+            // The system may have moved groups on since the last frame, or back then while the app was
             // busy. The event is about where it was when the event was made.
-            let was = match self.put_group(crate::input::time::current()) {
+            let was = match self.put_groups(crate::input::time::current()) {
                 Some(was) => was,
-                None if lets_go(&event) => None,
+                None if lets_go(&event) => Vec::new(),
                 None => return,
             };
             self.window_event(event_loop, id, event);
-            self.put_group_back(was);
+            self.put_groups_back(was);
             return;
         }
         self.window_event(event_loop, id, event);

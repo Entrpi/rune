@@ -1,4 +1,4 @@
-//! What the painter says about the group that moves ([`rune_present::away`]).
+//! What the painter says about the groups that move ([`rune_present::away`]).
 
 #![forbid(unsafe_code)]
 
@@ -18,14 +18,26 @@ pub struct Picture {
     pub content: u64,
     /// What it is scaled about, in the window's pixels at offset zero.
     pub anchor: [f32; 2],
+    /// The [veil](Shows::Veil) it is under.
+    pub veil: Option<NodeId>,
+}
+
+/// What a group that moves shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shows {
+    Picture(Picture),
+    /// Nothing itself. It only fades those under it.
+    Veil,
+    /// Nothing any more: the app has it gone.
+    Nothing,
 }
 
 /// What moves in the frame just painted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Moving {
-    /// The one group that moves as a whole, or the one asked about, what moves it, and whether it could
-    /// go.
-    pub group: Option<(NodeId, Mover, Result<Picture, Home>)>,
-    /// Something else moves that belongs with it, or might.
+    /// The groups that move as wholes, in the order they are painted, or the ones asked about, in theirs:
+    /// what moves each, and what it shows if it could go.
+    pub groups: Vec<(NodeId, Mover, Result<Shows, Home>)>,
+    /// Something else moves that belongs with them, or might.
     pub others: bool,
 }

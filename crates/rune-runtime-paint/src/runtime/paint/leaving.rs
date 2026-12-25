@@ -1,5 +1,5 @@
-//! Which group in the frame just painted the system may move ([`rune_present::away`]), and what its
-//! picture is. Nothing here changes the frame.
+//! Which groups in the frame just painted the system may move ([`rune_present::away`]), and what the
+//! picture of each is.
 
 #![forbid(unsafe_code)]
 
@@ -7,9 +7,11 @@ use rune_motion::{Mover, NodeId, Path, Pose, PropId, Vec2, prop};
 use rune_present::away::Home;
 use rune_runtime::runtime::motion::props as rp;
 use rune_runtime::runtime::paint::damage_emit::{EMPTY_LOCAL_BOUNDS, UNBOUNDED_LOCAL_BOUNDS};
-use rune_runtime::runtime::paint::leaving::{Moving, Picture};
+use rune_runtime::runtime::paint::leaving::{Moving, Picture, Shows};
+use rune_runtime::runtime::paint::state::Taken;
 use rune_runtime::runtime::{AnimSource, RuntimeCore};
 
+use super::helpers::{PaintHelpersCoreExt, SameBandSubtree};
 use super::keep::cycle::dot_cycle::instance_overlaps_rect;
 use crate::render::MAX_SPATIAL_NODES;
 
@@ -24,57 +26,103 @@ fn stays_put(p: PropId) -> bool {
     .contains(&p)
 }
 
-/// The group that could be shown by itself while it moves as a whole, and whether anything else moves
-/// that belongs with it, or might. With `only` it is about that group.
-fn mover(rt: &RuntimeCore, only: Option<(NodeId, Mover)>) -> (Option<(NodeId, Mover)>, bool) {
+/// As many go at once. Each is a surface of its own.
+const MOST: usize = 6;
+
+/// The groups that could be shown by themselves while they move as wholes, and whether anything else
+/// moves that belongs with them, or might. With some `away` it is about those.
+fn movers(rt: &RuntimeCore, away: &[(NodeId, Mover)]) -> (Vec<(NodeId, Mover)>, bool) {
     // These hold still too, and nothing placed by a group depends on them.
     const HOLD: u16 = AnimSource::TRACKS | AnimSource::LOOP | AnimSource::CARET_PULSE | AnimSource::ICON_ANIM | AnimSource::LIVE | AnimSource::TEXT_FILL;
     let mut others = rt.motion.anim_sources() & !HOLD != 0;
-    let (mut group, mut fades, mut fade) = (only, None, false);
+    let mut groups = away.to_vec();
     for (node, p) in rt.scene.store().active() {
         let by = if p == prop::OFFSET.id { Mover::Offset } else if p == prop::PRESENCE.id || p == prop::PRESENCE_OPACITY.id { Mover::Presence } else { others |= !stays_put(p); continue };
-        if only == Some((node, by)) { continue; }
-        if by == Mover::Presence && rt.scene.path(node, by, 0.0).is_ok_and(|p| p.only_fades()) {
-            fade |= fades.is_some_and(|f| f != node);
-            fades = Some(node);
-        } else if group.is_none_or(|g| g == (node, by)) { group = Some((node, by)); } else { others = true; }
+        if groups.contains(&(node, by)) || rt.scene.path(node, by, 0.0) == Err(rune_motion::NoPath::Still) { continue; }
+        // What only fades stays where it is. If it doesn't start with the others it holds while the app is
+        // busy, as it does without any.
+        if (!away.is_empty() || !starts(rt, node, by)) && by == Mover::Presence && rt.scene.path(node, by, 0.0).is_ok_and(|p| p.only_fades()) { continue; }
+        if !away.is_empty() { others = true; continue; }
+        // One that moves in two ways is no group.
+        others |= groups.len() == MOST || groups.iter().any(|(id, _)| *id == node);
+        groups.push((node, by));
     }
-    // What only fades stays where it is. Beside a group that goes it holds while the app is busy, as it
-    // does without one. By itself it can go too.
-    match group { Some(_) => (group, others), None => (fades.map(|f| (f, Mover::Presence)), others || fade) }
+    (groups, others)
 }
 
-/// Before the frame is painted: the group that starts to move with it and may go, so that it is painted
-/// to be shown by itself.
-pub fn choose(rt: &mut RuntimeCore) {
-    let leaving = &mut rt.paint.leaving;
-    (leaving.next, leaving.finished) = (None, None);
-    if !leaving.offered || leaving.id.is_some() { return; }
-    let (Some((id, by)), false) = mover(rt, None) else { return };
+/// Whether `by` starts to move `id` with this frame.
+fn starts(rt: &RuntimeCore, id: NodeId, by: Mover) -> bool {
     let store = rt.scene.store();
     let started = |t: Option<rune_motion::TrackId>| t.is_some_and(|t| store.started().contains(&t));
-    let starts = match by {
+    match by {
         Mover::Offset => store.is_animating(id, prop::OFFSET) && started(store.track_id(id, prop::OFFSET)),
         Mover::Presence => started(store.track_id(id, prop::PRESENCE)) || started(store.track_id(id, prop::PRESENCE_OPACITY)),
-    };
-    if starts { rt.paint.leaving.next = Some((id, by)); }
+    }
 }
 
-/// The group that moves in the frame just painted. `away` is the one that is away already, with the
-/// path the screen has it on: it stays the one asked about while it stands still. `now` is the time on
-/// that path.
-pub fn moving(rt: &RuntimeCore, away: Option<(NodeId, Mover, &Path)>, now: f64) -> Moving {
-    let (group, others) = mover(rt, away.map(|(id, by, _)| (id, by)));
-    let group = group.map(|(id, by)| (id, by, picture(rt, id, by, away.filter(|a| a.0 == id).map(|a| a.2), now)));
-    Moving { group, others }
+/// Before the frame is painted: the groups that are away, or that all start to move with it and may go, so
+/// that each is painted to be shown by itself.
+pub fn choose(rt: &mut RuntimeCore) {
+    rt.paint.leaving.taken.clear();
+    rt.paint.leaving.finished.clear();
+    let mut all = rt.paint.leaving.away.clone();
+    if all.is_empty() {
+        if !rt.paint.leaving.offered { return; }
+        let (movers, others) = movers(rt, &[]);
+        if others || !movers.iter().all(|&(id, by)| starts(rt, id, by)) { return; }
+        all = movers;
+    }
+    let taken: Vec<Taken> = all.iter().map(|&(id, by)| Taken { id, by, veil: by == Mover::Presence && veils(rt, id, &all) }).collect();
+    rt.paint.leaving.taken = taken;
 }
 
-fn picture(rt: &RuntimeCore, id: NodeId, by: Mover, shown: Option<&Path>, now: f64) -> Result<Picture, Home> {
+/// Whether `id` shows nothing itself, and only fades others of `all` that are inside it.
+fn veils(rt: &RuntimeCore, id: NodeId, all: &[(NodeId, Mover)]) -> bool {
+    let slot = |id| rt.tree.slot_of_id(id);
+    let Some(i) = slot(id) else { return false };
+    let inside: Vec<usize> = all.iter().filter(|(other, _)| *other != id).filter_map(|(other, _)| slot(*other)).filter(|j| rt.tree.is_descendant(*j, i)).collect();
+    if inside.is_empty() || !rt.scene.path(id, Mover::Presence, 0.0).or_else(|none| rt.scene.arrived(id, Mover::Presence).ok_or(none)).is_ok_and(|p| p.only_fades()) { return false; }
+    let shows = |j: usize| rt.live_own_paints(j, 1.0) > 0 || rt.tree.node(j).looping.is_some();
+    if shows(i) { return false; }
+    let mut sub = SameBandSubtree::descendants(&rt.tree, i);
+    while let Some(j) = sub.next(&rt.tree) { if shows(j) && !inside.iter().any(|root| rt.tree.is_descendant(j, *root)) { return false; } }
+    true
+}
+
+/// The groups that move in the frame just painted. `away` are those that are away already, with the paths
+/// the screen has them on: they stay the ones asked about while they stand still. `now` is the time on
+/// those paths.
+pub fn moving(rt: &RuntimeCore, away: &[(NodeId, Mover, Path)], now: f64) -> Moving {
+    let ids: Vec<_> = away.iter().map(|(id, by, _)| (*id, *by)).collect();
+    let (all, others) = movers(rt, &ids);
+    let sid = |id: NodeId| rt.paint.spatial.rigid.scopes.iter().find(|rs| rs.by_offset && rs.node_id == id).map(|rs| rs.sid);
+    let mates: Vec<u16> = all.iter().filter_map(|(id, _)| sid(*id)).collect();
+    let mut groups: Vec<_> = all.iter().enumerate().map(|(k, &(id, by))| (id, by, shows(rt, id, by, away.get(k).map(|a| &a.2), now, &mates))).collect();
+    // The later one is painted over the earlier.
+    if away.is_empty() && groups.len() > 1 {
+        let chunks = rt.paint.spatial.draw_chunks();
+        groups.sort_by_key(|(id, ..)| sid(*id).and_then(|sid| chunks.iter().position(|c| c.spatial_id == sid)));
+    }
+    Moving { groups, others }
+}
+
+fn shows(rt: &RuntimeCore, id: NodeId, by: Mover, shown: Option<&Path>, now: f64, mates: &[u16]) -> Result<Shows, Home> {
+    if shown.is_some() && !rt.scene.contains(id) { return Ok(Shows::Nothing); }
+    let leaving = &rt.paint.leaving;
+    // Painted as it is on its way, it can't be shown by itself.
+    if by == Mover::Presence && !leaving.finished.contains(&id) { return Err(Home::MidWay); }
+    if leaving.takes(id).is_some_and(|t| t.veil) { return Ok(Shows::Veil); }
+    let slot = rt.tree.slot_of_id(id);
+    let mut over = leaving.taken.iter().filter(|t| t.veil && slot.zip(rt.tree.slot_of_id(t.id)).is_some_and(|(i, veil)| rt.tree.is_descendant(i, veil)));
+    let veil = over.next().map(|t| t.id);
+    if over.next().is_some() { return Err(Home::Kind); }
+    picture(rt, id, by, shown, now, mates).map(|p| Shows::Picture(Picture { veil, ..p }))
+}
+
+fn picture(rt: &RuntimeCore, id: NodeId, by: Mover, shown: Option<&Path>, now: f64, mates: &[u16]) -> Result<Picture, Home> {
     let sp = &rt.paint.spatial;
     let store = rt.scene.store();
     if !(rt.time_scale == 1.0) { return Err(Home::Window); }
-    // Painted as it is on its way, it can't be shown by itself.
-    if by == Mover::Presence && rt.paint.leaving.finished != Some(id) { return Err(Home::MidWay); }
     let scope = sp.rigid.scopes.iter().find(|rs| rs.by_offset && rs.node_id == id).ok_or(Home::Kind)?;
     let sid = scope.sid;
     let entry = sp.entries.get(usize::from(sid)).filter(|e| e.by_offset && e.parent == 0 && usize::from(sid) < MAX_SPATIAL_NODES).ok_or(Home::Kind)?;
@@ -124,13 +172,14 @@ fn picture(rt: &RuntimeCore, id: NodeId, by: Mover, shown: Option<&Path>, now: f
     if through[0] < pop[0] || through[1] < pop[1] || through[2] > pop[2] || through[3] > pop[3] { return Err(Home::Unpainted); }
     let crop = [drawn[0].max(through[0].floor() as i32), drawn[1].max(through[1].floor() as i32), drawn[2].min(through[2].ceil() as i32), drawn[3].min(through[3].ceil() as i32)];
     // Nothing of it to be seen from here on: not worth a trip, but no reason to come back from one.
-    if crop[2] <= crop[0] || crop[3] <= crop[1] { return if shown.is_some() { Ok(Picture { sid, crop: [0; 4], clip, content, anchor }) } else { Err(Home::Kind) }; }
+    if crop[2] <= crop[0] || crop[3] <= crop[1] { return if shown.is_some() { Ok(Picture { sid, crop: [0; 4], clip, content, anchor, veil: None }) } else { Err(Home::Kind) }; }
 
     // Where that is seen in the window, over the whole way.
     let ((x0, x1), (y0, y1)) = (there(0, crop[0] as f32, crop[2] as f32), there(1, crop[1] as f32, crop[3] as f32));
     let swept = [x0.max(clip[0]), y0.max(clip[1]), x1.min(clip[2]), y1.min(clip[3])];
     let meets = |r: [f32; 4]| r[2] > swept[0] && r[0] < swept[2] && r[3] > swept[1] && r[1] < swept[3];
-    for c in &chunks[last + 1..] {
+    // Those that go with it lie over it in their layers too.
+    for c in chunks[last + 1..].iter().filter(|c| !mates.contains(&c.spatial_id)) {
         let Some(n) = sp.nodes().get(usize::from(c.spatial_id)) else { return Err(Home::Covered) };
         if c.local_bounds == EMPTY_LOCAL_BOUNDS { continue; }
         let b = c.local_bounds.map(|v| v as f32);
@@ -140,5 +189,5 @@ fn picture(rt: &RuntimeCore, id: NodeId, by: Mover, shown: Option<&Path>, now: f
     // The system draws these over the window at places of their own.
     let hosted = |r: [f32; 4]| meets([r[0], r[1], r[0] + r[2], r[1] + r[3]]);
     if rt.paint.host_dot_cycles().iter().any(|d| hosted(d.rect)) || rt.paint.host_carets().iter().any(|c| hosted(c.rect)) || !rt.native_views().is_empty() { return Err(Home::Kind); }
-    Ok(Picture { sid, crop, clip, content, anchor })
+    Ok(Picture { sid, crop, clip, content, anchor, veil: None })
 }

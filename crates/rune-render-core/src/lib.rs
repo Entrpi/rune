@@ -542,9 +542,9 @@ pub enum BatchBind {
 macro_rules! def_renderer {
     ($_vis:vis) => {
         pub struct Renderer {
-            /// The spatial scope somebody else shows, so the frame's picture doesn't ([`Self::leave_out`]).
+            /// The spatial scopes somebody else shows, so the frame's picture doesn't ([`Self::leave_out`]).
             #[doc(hidden)]
-            pub left_out: Option<u16>,
+            pub left_out: Vec<u16>,
             #[doc(hidden)]
             pub effect_warm: layers_core::EffectWarmSlot,
             #[doc(hidden)]

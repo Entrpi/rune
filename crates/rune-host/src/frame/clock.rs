@@ -191,11 +191,11 @@ impl FrameClock {
         // A group the system moves starts when the screen has it start.
         use rune_motion::prop;
         let store = rt.scene.store();
-        let away = rt.paint.leaving.id.map_or([None; 3], |(id, _)| [store.track_id(id, prop::OFFSET), store.track_id(id, prop::PRESENCE), store.track_id(id, prop::PRESENCE_OPACITY)]);
+        let away: Vec<_> = rt.paint.leaving.away.iter().flat_map(|&(id, _)| [store.track_id(id, prop::OFFSET), store.track_id(id, prop::PRESENCE), store.track_id(id, prop::PRESENCE_OPACITY)]).flatten().collect();
         if let Effects::One(Effect::Delay(late, starts)) = self.step(Event::Present(done)) {
             let mut kept: Vec<TrackId>;
-            let starts = if starts.iter().any(|id| away.contains(&Some(*id))) {
-                kept = starts.iter().copied().filter(|id| !away.contains(&Some(*id))).collect();
+            let starts = if starts.iter().any(|id| away.contains(id)) {
+                kept = starts.iter().copied().filter(|id| !away.contains(id)).collect();
                 &mut kept[..]
             } else {
                 starts

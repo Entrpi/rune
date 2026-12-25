@@ -30,22 +30,33 @@ use super::*;
 #[doc(hidden)] pub use scratch::clear_range_pool_for_test;
 
 /// What paint has to know of groups the system may move ([`rune_present::away`]).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct Leaving {
-    /// The window could give one away with this frame.
+    /// The window could give some away with this frame.
     #[doc(hidden)] pub offered: bool,
-    /// The one that is away, and what moves it.
-    #[doc(hidden)] pub id: Option<(rune_motion::NodeId, rune_motion::Mover)>,
-    /// The one that starts with this frame and may be the next to go.
-    #[doc(hidden)] pub next: Option<(rune_motion::NodeId, rune_motion::Mover)>,
-    /// The one on its way in or out that this frame has painted as if it were there.
-    #[doc(hidden)] pub finished: Option<rune_motion::NodeId>,
+    /// Those that are away, and what moves each.
+    #[doc(hidden)] pub away: Vec<(rune_motion::NodeId, rune_motion::Mover)>,
+    /// Those that this frame paints to be shown by themselves: the ones away, or if there are none, ones
+    /// that start with it and may go.
+    #[doc(hidden)] pub taken: Vec<Taken>,
+    /// Those of them on their way in or out that it has painted as if they were there.
+    #[doc(hidden)] pub finished: Vec<rune_motion::NodeId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub struct Taken {
+    #[doc(hidden)] pub id: rune_motion::NodeId,
+    #[doc(hidden)] pub by: rune_motion::Mover,
+    /// It shows nothing itself, and only fades others of them that are inside it.
+    #[doc(hidden)] pub veil: bool,
 }
 
 impl Leaving {
-    /// What moves `id`, if it is painted to be shown by itself: as it is at rest, for somebody else to
+    /// How `id` is taken, if it is painted to be shown by itself: as it is at rest, for somebody else to
     /// move.
-    #[doc(hidden)] pub fn takes(&self, id: rune_motion::NodeId) -> Option<rune_motion::Mover> { self.id.or(self.next).filter(|(which, _)| *which == id).map(|(_, by)| by) }
+    #[doc(hidden)] pub fn takes(&self, id: rune_motion::NodeId) -> Option<Taken> { self.taken.iter().find(|t| t.id == id).copied() }
+    /// Whether it is painted so and goes out or comes in.
+    #[doc(hidden)] pub fn takes_presence(&self, id: rune_motion::NodeId) -> bool { self.takes(id).is_some_and(|t| t.by == rune_motion::Mover::Presence) }
 }
 
 /// Retained paint-pass scratch, reuse record, drawn geometry, layer caches and per-frame paint
@@ -77,7 +88,7 @@ impl Leaving {
     #[doc(hidden)] pub native_dot_cycles: bool,
     /// macOS windowed live GPU windows offload eligible unobstructed hard-blinking carets to Core Animation.
     #[doc(hidden)] pub native_carets: bool,
-    /// The group moved by its own offset that the window leaves to the system, if any.
+    /// The groups that the window leaves to the system, if any.
     #[doc(hidden)] pub leaving: Leaving,
     /// Wayland compositor behind-window blur backs `El::system_material` elements on this
     /// transparent surface when `WindowBackdrop::None` is active.

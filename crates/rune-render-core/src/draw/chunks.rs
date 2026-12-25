@@ -579,7 +579,7 @@ impl Renderer {
             if ac.logical_start >= range.end {
                 break;
             }
-            if match only { Some(group) => ac.spatial_id != group.sid, None => self.left_out == Some(ac.spatial_id) } {
+            if match only { Some(group) => ac.spatial_id != group.sid, None => self.left_out.contains(&ac.spatial_id) } {
                 continue;
             }
             let Some(slot) = arena.slots.get(&ac.chunk_id) else {

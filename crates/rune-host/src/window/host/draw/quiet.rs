@@ -317,6 +317,9 @@ impl WindowFrame<'_> {
             self.host.step_opacity(now_secs, true);
         }
         let step_mode = quiet_step_passive_shape_mode(self.host.app.rt(), opaque_due);
+        // Something may start to move in this step, and then the frame is drawn after all.
+        #[cfg(target_os = "macos")]
+        self.moving_before_step(at);
         let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
             self,
             |h| h.host.app.rt_mut(),

@@ -66,8 +66,8 @@ pub(crate) fn select_hoist_bounds<'a>(
 }
 
 impl Renderer {
-    /// Leaves the draws of spatial scope `sid` out of every frame drawn from now on, or none.
-    pub fn leave_out(&mut self, sid: Option<u16>) { self.left_out = sid; }
+    /// Leaves the draws of these spatial scopes out of every frame drawn from now on.
+    pub fn leave_out(&mut self, sids: impl IntoIterator<Item = u16>) { self.left_out.clear(); self.left_out.extend(sids); }
 
     /// Frames aren't drawn from chunks here, so no scope can be drawn by itself.
     #[cfg(not(any(feature = "uber-shaders", test)))]
