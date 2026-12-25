@@ -64,6 +64,8 @@ fn resting_visual_eq(rp: &RigidChildPose, b: &PresentedVisualBits, transform: [u
 /// Updates `SpatialRigidState::motion`, ticks quiet-frame TTLs down, and evicts unmounted nodes.
 #[inline]
 pub(super) fn sync_rigid_frame(rt: &mut RuntimeCore) {
+    // Without kept paint nothing is handed over.
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     crate::runtime::paint::leaving::choose(rt);
     let leaves = !rt.paint.leaving.taken.is_empty();
     let sp = &mut rt.paint.spatial;

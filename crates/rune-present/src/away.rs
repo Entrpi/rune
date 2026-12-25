@@ -89,10 +89,10 @@ pub enum Motion {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The frame has stepped and is about to be drawn. It was meant to be seen at `due`, and nothing
-    /// it changes can be seen before `seen`, which is later when the step took long. The screen shows a
-    /// new picture every `period` seconds.
-    Frame { motion: Motion, due: f64, seen: f64, period: f64 },
+    /// The frame has stepped and is about to be drawn. It was meant to be seen at `due`, and its picture
+    /// can't be seen before `seen`, which is later when the step took long. What it changes about layers
+    /// can be seen from `soon` on. The screen shows a new picture every `period` seconds.
+    Frame { motion: Motion, due: f64, seen: f64, soon: f64, period: f64 },
     /// What the planned change needs is there, or can't be had.
     Ready(bool),
     /// The frame has been handed to the screen, or was dropped. Due only for one that [changes
@@ -377,10 +377,10 @@ impl Away {
 
     pub fn step(&mut self, event: Event) -> Effects<Effect> {
         match event {
-            Event::Frame { motion, due, seen, period } => {
+            Event::Frame { motion, due, seen, soon, period } => {
                 // A frame that was given up before it was presented changed nothing.
                 let mut effects = if self.changes() { self.step(Event::Presented(false)) } else { Effects::none() };
-                effects.extend(self.frame(motion, due, seen, period));
+                effects.extend(self.frame(motion, due, seen, soon, period));
                 effects
             }
             Event::Ready(ok) => {
@@ -415,7 +415,7 @@ impl Away {
         }
     }
 
-    fn frame(&mut self, motion: Motion, due: f64, seen: f64, period: f64) -> Effects<Effect> {
+    fn frame(&mut self, motion: Motion, due: f64, seen: f64, soon: f64, period: f64) -> Effects<Effect> {
         (self.seen, self.period) = (seen, period);
         match std::mem::take(&mut self.state) {
             was @ (State::Rest | State::Moves) => {
@@ -426,9 +426,10 @@ impl Away {
                 self.state = match motion {
                     Motion::Of(..) if still => State::Rest,
                     Motion::Of(now, Ok(())) if rested && now.iter().all(|(.., does)| matches!(does, Does::Goes(_))) => {
-                        // Nobody has seen them move yet, so they start when they are first seen. One that a
-                        // handler started after a pause has run on since the last frame, unseen.
-                        let late = |path: Path| seen - due + (self.first - path.start()).max(0.0);
+                        // Nobody has seen them move yet, so they start when they are first seen: as soon as
+                        // their layers are, for the patch has all the rest. One that a handler started after
+                        // a pause has run on since the last frame, unseen.
+                        let late = |path: Path| soon - due + (self.first - path.start()).max(0.0);
                         let legs: Legs = now.iter().filter_map(|&(id, by, does)| if let Does::Goes(path) = does { Some(Leg { id, by, path: path.later(late(path)) }) } else { None }).collect();
                         (self.state, self.redo) = (State::Lifting { legs: legs.clone(), ready: false }, None);
                         return Effects::one(Effect::Prepare(legs));

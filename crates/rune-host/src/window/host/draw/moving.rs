@@ -54,6 +54,9 @@ fn media(at: Instant) -> f64 {
 
 /// The most that the groups may cover together, in windows: each pixel of it is four bytes.
 const MOST_COVERED: f64 = 2.5;
+/// How long after the step the layers of a frame are handed over, or so: a movement is that much further
+/// on when it is first seen if it takes longer.
+const WORK: f64 = 0.003;
 /// Input is never older than this when it is handled: a window blocked for longer is as good as gone.
 const OLDEST_INPUT: f64 = 60.0;
 
@@ -209,6 +212,8 @@ impl WindowFrame<'_> {
         let prepared = std::mem::take(&mut g.prepared);
         // Work that ran past the refresh this frame was for is seen with a later one.
         let seen = due.max(now + period);
+        // Its layers are handed over once the GPU has drawn them, and seen with the next refresh.
+        let soon = now + WORK;
         let away: Vec<_> = g.away.legs().map(|leg| (leg.id, leg.by, leg.path)).collect();
         let found = moving(rt, &away, due);
         g.pictures = found.groups.iter().filter_map(|(id, _, shows)| shows.ok().map(|shows| (*id, shows))).collect();
@@ -227,7 +232,7 @@ impl WindowFrame<'_> {
         let there = |id: NodeId| g.pictures.iter().any(|(other, shows)| *other == id && !matches!(shows, Shows::Picture(_)));
         let lost = away.iter().any(|(id, ..)| !scoped(*id) && !there(*id));
         let motion = if lost { Motion::Other(Home::Changes) } else { g.away.motion(&rt.scene, found.groups.iter().map(|(id, by, _)| (*id, *by)), may, found.others) };
-        let effects = g.away.step(Event::Frame { motion, due, seen, period });
+        let effects = g.away.step(Event::Frame { motion, due, seen, soon, period });
         g.act(effects);
         // Painted as if they were there, for layers to show them on their way. The window does so itself
         // with this frame, so it is painted once more, as it is.

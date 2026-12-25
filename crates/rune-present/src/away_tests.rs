@@ -237,12 +237,13 @@ impl World {
         self.scene.frame_at(self.scene.store().now() + step.dt);
         let now = begin + t.slow * P;
         let seen = due.max(AHEAD + now + if t.slow < 1.0 { 0.0 } else { P }) + self.after * P;
+        let soon = AHEAD + if t.slow < 1.0 { begin + P } else { (now / P + 1e-6).floor() * P + P };
         let may = if t.fault == Fault::Covered { Err(Home::Covered) } else { Ok(()) };
         let going: Vec<_> = self.groups.iter().map(|g| (g.id, g.by)).filter(|(id, by)| self.moves(*id, *by)).collect();
         // Painted by itself, one that starts while others are away can't join them.
         let late = self.away.is_away() && going.iter().any(|(id, _)| self.away.legs().all(|leg| leg.id != *id));
         let motion = self.away.motion(&self.scene, going, may, late || self.moves(OTHER, Mover::Offset));
-        let e = self.away.step(Event::Frame { motion, due, seen, period: P });
+        let e = self.away.step(Event::Frame { motion, due, seen, soon, period: P });
         let prepares = e.clone().into_iter().find_map(|e| if let Effect::Prepare(legs) = e { Some(legs) } else { None });
         self.effects(e, self.k + 1, [None; 2]);
         if prepares.is_some() { let e = self.away.step(Event::Ready(t.fault != Fault::NoSurface)); self.effects(e, self.k + 1, [None; 2]); }
@@ -606,7 +607,7 @@ fn what_a_press_starts_after_a_pause_starts_when_it_is_first_seen() {
     // The store catches up on what spins, and on this.
     let w = must(&[turn(Act::Spins, 0.0, Fault::No), QUIET, turn(Act::Nothing, 60.0, Fault::No), Turn { between: true, ..turn(Act::To(180.0), 0.0, Fault::No) }]);
     let Layer::Runs { on } = w.layers[1].1[0] else { panic!("away") };
-    let first = AHEAD + w.windows.iter().find(|(_, has)| has[0].is_none()).unwrap().0 as f64 * P;
+    let first = AHEAD + w.layers[1].0 as f64 * P;
     assert!((on.path().start() - first).abs() < 1.1 * P, "starts at {}, first seen at {first}", on.path().start());
 }
 
