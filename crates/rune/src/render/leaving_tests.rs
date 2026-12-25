@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use rune_motion::{NodeId, Vec2, prop};
+use rune_motion::{Mover, NodeId, Pose, SpringPair, Transition, Vec2, prop};
 use rune_present::away::Home;
 use rune_runtime::runtime::paint::spatial::{OffsetScopes, rigid::TEST_OFFSET_SCOPES};
 use rune_runtime::runtime::paint::leaving::Picture;
@@ -13,7 +13,7 @@ use crate::{Color, Cx, El, Env, FontSmoothing, Live, Runtime, Spring, TextStyle,
 const SPRING: Spring = Spring::new(0.4, 0.0);
 const SIZE: (f32, f32) = (400.0, 300.0);
 
-struct State { x: Live<[f32; 2]>, y: Live<[f32; 2]>, scene: &'static str, pressed: Vec<usize>, n: usize }
+struct State { open: bool, x: Live<[f32; 2]>, y: Live<[f32; 2]>, scene: &'static str, pressed: Vec<usize>, n: usize }
 
 fn grey(v: f32) -> Color { Color { r: v, g: v, b: v, a: 1.0 } }
 
@@ -36,13 +36,27 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         "snaps" => back.child(away(card()).motion_snaps()),
         "two" => back.child(list(3)).child(el().absolute(260.0, 40.0).size(80.0, 50.0).fill(grey(0.4)).key("other").live_offset(s.y.smooth(SPRING))),
         "hover" => back.child(list(3)).child(el().absolute(260.0, 40.0).size(80.0, 50.0).fill(grey(0.4)).key("button").hover(grey(0.9)).on_press(|_: &mut State, _: &mut Tx| {})),
-        _ => unreachable!(),
+        // What comes in: over the rows, with something under it that only fades.
+        way => {
+            let back = back.child(rows(6).absolute(20.0, 20.0).size(200.0, 120.0));
+            if !s.open { return back; }
+            let panel = card().size(180.0, 90.0).shadow(6.0, 4.0, Color { a: 0.4, ..Color::BLACK }).child(text("a panel").font(TextStyle::new(13.0, 400.0)));
+            let ease = |t: Transition| t.springs(SpringPair::new(SPRING, SPRING));
+            match way {
+                "fades" => back.child(panel.key("group").transition(ease(Transition::opacity()))),
+                "dialog" => back.child(panel.key("group").transition(ease(Transition::scale(0.96)))),
+                "sheet" => back
+                    .child(el().absolute(0.0, 0.0).w_full().h_full().key("scrim").fill(Color { a: 0.5, ..Color::BLACK }).transition(ease(Transition::opacity())))
+                    .child(el().absolute(0.0, 0.0).w_full().h_full().key("around").transition(Transition::none()).clip_soft(0.0).child(panel.key("group").transition(ease(Transition::offset(0.0, 260.0))))),
+                _ => unreachable!(),
+            }
+        }
     }
 }
 
 fn new(scene: &'static str, scale: f32) -> Runtime<State> {
     TEST_OFFSET_SCOPES.with(|c| c.set(Some(OffsetScopes::Glide)));
-    let mut rt = Runtime::new(State { x: Live::new([0.0, 0.0]), y: Live::new([0.0, 0.0]), scene, pressed: Vec::new(), n: 0 }, view, SIZE, Env::new(true, scale));
+    let mut rt = Runtime::new(State { open: false, x: Live::new([0.0, 0.0]), y: Live::new([0.0, 0.0]), scene, pressed: Vec::new(), n: 0 }, view, SIZE, Env::new(true, scale));
     rt.set_font_smoothing(FontSmoothing::On);
     for _ in 0..3 { rt.frame(1.0 / 60.0); }
     rt
@@ -54,7 +68,7 @@ fn first(rt: &mut Runtime<State>, to: [f32; 2]) -> (NodeId, Result<Picture, Home
     rt.state.x.set(to);
     rt.frame(1.0 / 120.0);
     let m = moving(rt.core(), None, 0.0);
-    let (id, picture) = m.group.expect("a group moves");
+    let (id, _, picture) = m.group.expect("a group moves");
     (id, picture, m.others)
 }
 
@@ -66,13 +80,13 @@ fn a_group_can_go_with_its_first_frame_and_its_picture_stays_the_same_on_the_way
         let (id, picture, others) = first(&mut rt, [0.0, 90.0]);
         let picture = picture.unwrap_or_else(|why| panic!("{scene} at {scale}: {why:?}"));
         assert!(!others, "{scene}");
-        rt.core_mut().paint.leaving.id = Some(id);
+        rt.core_mut().paint.leaving.id = Some((id, Mover::Offset));
         let path = rt.core().scene.store().path(id, prop::OFFSET, 0.0).unwrap();
         let mut frames = 0;
         while rt.core().scene.store().is_animating(id, prop::OFFSET) {
             rt.frame(1.0 / 120.0);
             let now = rt.core().scene.store().now();
-            let Some((_, Ok(p))) = moving(rt.core(), Some((id, &path)), now).group else { break };
+            let Some((_, _, Ok(p))) = moving(rt.core(), Some((id, Mover::Offset, &path)), now).group else { break };
             assert_eq!((p.sid, p.content, p.clip), (picture.sid, picture.content, picture.clip), "{scene} at {scale}, frame {frames}");
             frames += 1;
         }
@@ -112,11 +126,11 @@ fn another_motion_counts_only_when_it_moves_something() {
 fn a_change_of_what_it_shows_shows() {
     let mut rt = new("rows", 1.0);
     let (id, picture, _) = first(&mut rt, [0.0, 90.0]);
-    rt.core_mut().paint.leaving.id = Some(id);
+    rt.core_mut().paint.leaving.id = Some((id, Mover::Offset));
     rt.state.n = 7;
     rt.invalidate();
     rt.frame(1.0 / 120.0);
-    let now = moving(rt.core(), None, 0.0).group.unwrap().1;
+    let now = moving(rt.core(), None, 0.0).group.unwrap().2;
     assert!(now.is_err() || now != picture, "it goes home, or its picture is another: {now:?}");
 }
 
@@ -157,12 +171,12 @@ fn window_and_group_together_are_the_whole_picture() {
     for scene in ["rows", "card", "clipped", "beside"] { for scale in [1.0, 1.5, 2.0] { for at in [0.0, 24.0] {
         let mut rt = new(scene, scale);
         let (id, _, _) = first(&mut rt, [0.0, 40.0]);
-        rt.core_mut().paint.leaving.id = Some(id);
+        rt.core_mut().paint.leaving.id = Some((id, Mover::Offset));
         let path = rt.core().scene.store().path(id, prop::OFFSET, 0.0).unwrap();
         rt.state.x.snap([0.0, at]);
         for _ in 0..2 { rt.frame(1.0 / 120.0); }
         let end = path.end();
-        let m = moving(rt.core(), Some((id, &path)), end).group.unwrap().1.unwrap_or_else(|why| panic!("{scene}: {why:?}"));
+        let m = moving(rt.core(), Some((id, Mover::Offset, &path)), end).group.unwrap().2.unwrap_or_else(|why| panic!("{scene}: {why:?}"));
         let size = ((SIZE.0 * scale) as u32, (SIZE.1 * scale) as u32);
         let window = Offscreen::new(&gpu.device, size.0, size.1);
         let (w, h) = ((m.crop[2] - m.crop[0]) as u32, (m.crop[3] - m.crop[1]) as u32);
@@ -201,4 +215,105 @@ fn window_and_group_together_are_the_whole_picture() {
         assert!(there > 300 && gone > 300, "{scene} at {scale}: there is a group, and the window lacks it: {there} {gone}");
         assert!(worst <= 2, "{scene} at {scale}, group at {at}: a channel is off by {worst} of 255");
     } } }
+}
+
+/// The group of a frame, drawn by itself, and the window without it.
+fn drawn(rt: &mut Runtime<State>, gpu: &crate::render::Gpu, scale: f32, m: Option<&Picture>) -> (Vec<u8>, Option<Vec<u8>>) {
+    use crate::render::{DrawChunkRef, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    let size = ((SIZE.0 * scale) as u32, (SIZE.1 * scale) as u32);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_srgb_blend(true);
+    let core = rt.core_mut();
+    let instances = core.instances.clone();
+    let nodes = core.paint.spatial.nodes().to_vec();
+    let refs: Vec<_> = core.paint.spatial.draw_chunks().iter().map(|c| DrawChunkRef { chunk_id: c.chunk_id, revision: c.revision, spatial_id: c.spatial_id, instances: &instances[c.range.clone()] }).collect();
+    if refs.is_empty() { renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &instances, size); } else { renderer.prepare_chunks(&gpu.device, &gpu.queue, &mut core.text.atlas, &nodes, &refs, size); }
+    let window = Offscreen::new(&gpu.device, size.0, size.1);
+    renderer.leave_out(m.map(|m| m.sid));
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &window.view, [0.05, 0.05, 0.05, 1.0]);
+    window.copy(&mut enc);
+    renderer.submit(&gpu.queue, enc);
+    let window = window.read(&gpu.device);
+    let own = m.map(|m| {
+        let group = Offscreen::new(&gpu.device, (m.crop[2] - m.crop[0]) as u32, (m.crop[3] - m.crop[1]) as u32);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_group(&gpu.device, &mut enc, &group.view, m.sid, m.crop));
+        group.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        group.read(&gpu.device)
+    });
+    (window, own)
+}
+
+#[test]
+fn what_comes_in_is_painted_as_it_will_rest_and_stays_so_on_its_way() {
+    use crate::render::Gpu;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    for way in ["fades", "dialog", "sheet"] { for scale in [1.0, 2.0] {
+        let mut rt = new(way, scale);
+        rt.core_mut().paint.leaving.offered = true;
+        rt.update(|s, _| s.open = true);
+        rt.frame(1.0 / 120.0);
+        let m = moving(rt.core(), None, 0.0);
+        let (id, by, picture) = m.group.expect("something comes in");
+        let picture = picture.unwrap_or_else(|why| panic!("{way} at {scale}: {why:?}"));
+        assert_eq!((by, m.others), (Mover::Presence, false), "{way}");
+        rt.core_mut().paint.leaving.id = Some((id, by));
+        let path = rt.core().scene.path(id, by, 0.0).unwrap();
+        // Halfway: the same picture, and the pose the scene has.
+        for frame in 0..12 {
+            rt.frame(1.0 / 120.0);
+            let now = rt.core().scene.store().now();
+            let p = moving(rt.core(), Some((id, by, &path)), now).group.unwrap().2.unwrap_or_else(|why| panic!("{way} at {scale}, frame {frame}: {why:?}"));
+            assert_eq!((p.sid, p.content, p.clip), (picture.sid, picture.content, picture.clip), "{way} at {scale}, frame {frame}");
+        }
+        let pose = rt.core().scene.pose(id, by).unwrap();
+        assert!(!pose.close(&Pose::REST) && pose.opacity > 0.05, "{way}: still on its way: {pose:?}");
+        let m = moving(rt.core(), Some((id, by, &path)), rt.core().scene.store().now()).group.unwrap().2.unwrap();
+        let (window, own) = drawn(&mut rt, &gpu, scale, Some(&m));
+        let own = own.unwrap();
+        // The same window with it there for good, and one where it never came.
+        let mut there = new(way, scale);
+        there.update(|s, _| s.open = true);
+        for _ in 0..240 { there.frame(1.0 / 120.0); }
+        let (whole, _) = drawn(&mut there, &gpu, scale, None);
+        let (w, h, gw) = ((SIZE.0 * scale) as i32, (SIZE.1 * scale) as i32, m.crop[2] - m.crop[0]);
+        let (mut worst, mut covered) = (0, 0);
+        for y in m.crop[1].max(0)..m.crop[3].min(h) { for x in m.crop[0].max(0)..m.crop[2].min(w) {
+            let j = ((y - m.crop[1]) * gw + x - m.crop[0]) as usize * 4;
+            // Under a shadow the window lies through, and what fades beside it is on its way too.
+            if own[j + 3] < 255 { continue; }
+            covered += 1;
+            let i = (y * w + x) as usize * 4;
+            for c in 0..3 { worst = worst.max(own[j + c].abs_diff(whole[i + c])); }
+        } }
+        assert!(covered as f32 > 0.8 * 180.0 * 90.0 * scale * scale, "{way} at {scale}: {covered}");
+        assert!(worst <= 2, "{way} at {scale}: off by {worst} of 255");
+        // The window doesn't have it.
+        let mut none = new(way, scale);
+        let (empty, _) = drawn(&mut none, &gpu, scale, None);
+        if way != "sheet" { assert!(window.iter().zip(&empty).all(|(a, b)| a.abs_diff(*b) <= 1), "{way}: the window has something of it"); }
+    } }
+}
+
+#[test]
+fn a_group_nobody_takes_is_painted_on_its_way_as_ever() {
+    for way in ["fades", "dialog", "sheet"] {
+        let run = |offered: bool| {
+            let mut rt = new(way, 1.0);
+            rt.update(|s, _| s.open = true);
+            (0..20).map(|_| {
+                rt.core_mut().paint.leaving.offered = offered;
+                rt.frame(1.0 / 120.0);
+                if rt.core().paint.leaving.finished.is_some() {
+                    // The window keeps it after all.
+                    rt.core_mut().paint.leaving = Default::default();
+                    rune_runtime::runtime::hooks::paint::build(rt.core_mut());
+                }
+                rt.core().instances.iter().map(|q| (q.rect.map(f32::to_bits), q.fill.map(f32::to_bits))).collect::<Vec<_>>()
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(run(true), run(false), "{way}");
+    }
 }

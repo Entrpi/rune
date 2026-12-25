@@ -267,7 +267,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 cold::update_scale_settling_cold(&mut self.paint, &self.scene, n.id, (p_scale_anim, has_live_scale, tracked_scale, xy_uniform, self.t, self.settled), &mut has_static_scales)
             } else { (None, false) };
             let own_scale_anim = state_scale_anim || p_scale_anim || own_loop_scaling;
-            let presence_anim = store.is_animating(n.id, prop::PRESENCE);
+            let presence_anim = self.paint.leaving.finished != Some(n.id) && store.is_animating(n.id, prop::PRESENCE);
             let presence_scales = presence_anim && self.scene.presence_scales(n.id);
             let prop_scale_anim = store.is_animating(n.id, prop::SCALE);
             let (own_rotate_x, own_rotate_y) = (presented_rotate_x(&self.scene, n), presented_rotate_y(&self.scene, n));

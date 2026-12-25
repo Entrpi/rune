@@ -5,10 +5,14 @@
 //! paint gives the subtree (`Glides::glide`, easing from the origin's whole pixel to the
 //! target's); otherwise it sits on `round(offset * scale)`, the shift `offset_delta_px` gives
 //! every box at rest.
+//!
+//! A group on its way in or out opens one only when somebody else is to show it
+//! ([`crate::runtime::paint::leaving`]). It is painted as if it were there, and its node carries how far
+//! it is moved. Nothing carries its opacity and its size: the window mustn't draw it.
 
 #![forbid(unsafe_code)]
 
-use rune_motion::{NodeId, Phase, Presented, Rect, Scene, Vec2, flags, prop, snap::{grid, snap_rect}};
+use rune_motion::{Mover, NodeId, Phase, Pose, Presented, Rect, Scene, Transform, Vec2, flags, prop, snap::{grid, snap_rect}};
 use rune_paint::NO_CLIP;
 use rune_runtime::runtime::RuntimeCore;
 use rune_runtime::runtime::motion::scene_access::{SceneReadCtx, exact_rect_at, exact_x_f64_at, exact_y_f64_at, get_offset_or_zero};
@@ -57,9 +61,17 @@ pub(super) fn steady(local: Rect, was: Option<&SpatialRigidChild>, id: NodeId, s
     } else { local }
 }
 
+/// How far something is moved from where it is laid out by its own offset, and by its way in or out if it
+/// is `finished`.
+fn moved(scene: &Scene, id: NodeId, finished: bool) -> Vec2 {
+    let o = get_offset_or_zero(scene, id);
+    let way = if finished { scene.pose(id, Mover::Presence).unwrap_or(Pose::REST).offset } else { Vec2::ZERO };
+    Vec2::new(o.x + way.x, o.y + way.y)
+}
+
 /// The owner's offset when nothing but that offset moved it since its baseline.
-pub(super) fn moved_only_by_offset(scene: &Scene, rs: &SpatialRigidScope, owner: Rect, s: f32) -> Option<[f64; 2]> {
-    let o = get_offset_or_zero(scene, rs.node_id);
+pub(super) fn moved_only_by_offset(scene: &Scene, rs: &SpatialRigidScope, finished: bool, owner: Rect, s: f32) -> Option<[f64; 2]> {
+    let o = moved(scene, rs.node_id, finished);
     let d = [f64::from(o.x), f64::from(o.y)];
     let same = |now: f32, d: f64, base: f32| (f64::from(now) - d - f64::from(base)).abs() * f64::from(s) <= f64::from(rigid::WOBBLE_PX);
     (same(owner.x, d[0], rs.base_pos_pt[0]) && same(owner.y, d[1], rs.base_pos_pt[1])).then_some(d)
@@ -128,19 +140,34 @@ pub(super) fn try_open(
     let mode = offset_scopes();
     if mode == OffsetScopes::Off || !rt.paint.spatial.frame_enabled || rt.paint.spatial.needs_retry { return false; }
     let id = rt.tree.node(i).id;
+    if rt.paint.leaving.takes(id) == Some(Mover::Presence) {
+        let now = moved(&rt.scene, id, true);
+        // Its own fade and size, or one around it, would be in the picture.
+        let store = rt.scene.store();
+        let plain = store.get(id, prop::OPACITY).unwrap_or(rt.scene.base_opacity(id)) >= 1.0 && store.get(id, prop::SCALE).unwrap_or(1.0) == 1.0 && !store.is_animating(id, prop::OFFSET);
+        let was = *p;
+        (p.opacity, p.phase) = (1.0, Phase::Present);
+        p.transform = Transform { scale: Vec2::new(1.0, 1.0), ..p.transform };
+        if plain && open_cold(rt, i, id, (now, true, rt.paint.spatial.rigid.is_offset_promoted(id), mode), true, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s) {
+            rt.paint.leaving.finished = Some(id);
+            return true;
+        }
+        *p = was;
+        return false;
+    }
     let promoted = rt.paint.spatial.rigid.is_offset_promoted(id);
     if !promoted && !rt.paint.spatial.rigid.offset_motion { return false; }
     let now = get_offset_or_zero(&rt.scene, id);
     let moving = rt.scene.store().is_animating(id, prop::OFFSET);
     if !promoted && !moving && now == Vec2::ZERO { return false; }
-    open_cold(rt, i, id, (now, moving, promoted, mode), p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s)
+    open_cold(rt, i, id, (now, moving, promoted, mode), false, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s)
 }
 
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn open_cold(
-    rt: &mut RuntimeCore, i: usize, id: NodeId, (now, moving, promoted, mode): (Vec2, bool, bool, OffsetScopes), p: &mut Presented, pinh: &mut Inh,
+    rt: &mut RuntimeCore, i: usize, id: NodeId, (now, moving, promoted, mode): (Vec2, bool, bool, OffsetScopes), finished: bool, p: &mut Presented, pinh: &mut Inh,
     pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>,
     layers: &[(usize, usize, usize)], is_flight: bool, raised: bool, s: f32,
 ) -> bool {
@@ -177,10 +204,9 @@ fn open_cold(
     {
         return false;
     }
-    let target = if moving { rt.scene.store().target(id, prop::OFFSET).unwrap_or(now) } else { now };
+    let target = if moving && !finished { rt.scene.store().target(id, prop::OFFSET).unwrap_or(now) } else { now };
     // Whoever moves its picture moves the text in it, so that needs no phases, and a plain box is worth it.
-    let starts = || { let store = rt.scene.store(); store.track_id(id, prop::OFFSET).is_some_and(|t| store.started().contains(&t)) };
-    let leaves = rt.paint.leaving.takes(id, moving && starts());
+    let leaves = rt.paint.leaving.takes(id).is_some();
     // Once its glyphs carry their phases along an axis they keep them while the scope lasts.
     let mut phases = rt.paint.spatial.prev_phases(id);
     if leaves {
@@ -193,9 +219,12 @@ fn open_cold(
         }
         phases = [phases[0] || target.x != now.x, phases[1] || target.y != now.y];
     }
-    let left_pt = [f64::from(target.x) - f64::from(now.x), f64::from(target.y) - f64::from(now.y)];
-    // Its own offset must be all that still moves it.
-    if let Some(rest) = rt.scene_rest_at(i, id) {
+    let mut left_pt = [f64::from(target.x) - f64::from(now.x), f64::from(target.y) - f64::from(now.y)];
+    if finished {
+        // What is in it goes where it goes.
+        if let Some(rest) = rt.scene_rest_at(i, id) { left_pt = [f64::from(rest.x) - f64::from(p.rect.x), f64::from(rest.y) - f64::from(p.rect.y)]; }
+    } else if let Some(rest) = rt.scene_rest_at(i, id) {
+        // Its own offset must be all that still moves it.
         let off = |rest: f32, at: f32, left: f64| ((f64::from(rest) - f64::from(at) - left) * f64::from(s)).abs() > f64::from(rigid::WOBBLE_PX);
         if off(rest.x, p.rect.x, left_pt[0]) || off(rest.y, p.rect.y, left_pt[1]) || off(rest.w, p.rect.w, 0.0) || off(rest.h, p.rect.h, 0.0) { return false; }
     }
@@ -216,7 +245,8 @@ fn open_cold(
     if pcold.snap_parent.is_some() && live_leaf::snap_box_px(base, inh_d, [nw, nh], rigid_px, None, s, cap_thin).is_none_or(|(lo, ext, _)| (lo, ext) != (base_lo, base_ext)) { return false; }
     let cull_vp = rt.paint.spatial.active_cull_vp(rt.paint.spatial.frame_vp);
     let (sx, sy) = (now.x * s, now.y * s);
-    if !rigid::overlaps_cull([r_exact[0] + sx, r_exact[1] + sy, r_exact[2] + sx, r_exact[3] + sy], cull_vp) { return false; }
+    // What comes in may still be outside.
+    if !finished && !rigid::overlaps_cull([r_exact[0] + sx, r_exact[1] + sy, r_exact[2] + sx, r_exact[3] + sy], cull_vp) { return false; }
     let parent_sid = rt.paint.spatial.cur_sid();
     if !promoted {
         // A value set directly (a drag) has to have moved the box since the last frame.
@@ -258,7 +288,7 @@ fn open_cold(
         None => fresh,
     };
     if phases != rt.paint.spatial.prev_phases(id) { rt.paint.pixel_snap.or_insert().hold(); }
-    let (delta_px, between) = shift_px(rt, id, now, (moving && !steps).then_some(target), s);
+    let (delta_px, between) = shift_px(rt, id, now, (moving && !steps && !finished).then_some(target), s);
     let next_sid = rt.paint.spatial.entries.len().max(1) as u16;
     (scope.sid, scope.delta_pt, scope.delta_px, scope.left_pt) = (next_sid, d, delta_px, left_pt);
     let pe = rt.paint.spatial.entries.get(usize::from(parent_sid)).copied().unwrap_or(SpatialEntry::IDENTITY);

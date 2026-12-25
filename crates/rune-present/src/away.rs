@@ -230,6 +230,11 @@ impl Away {
         }
     }
 
+    /// The group, if the picture being drawn leaves it out, or will once what that needs is there.
+    pub fn left_out_with(&self, id: NodeId) -> Option<NodeId> {
+        match self.state { State::Lifting { leg, .. } => Some(leg.id), _ => self.left_out() }.filter(|out| *out == id)
+    }
+
     /// Whether the patch is there: [`Event::Shown`] is due.
     pub fn patched(&self) -> bool { self.patch.is_some() }
 

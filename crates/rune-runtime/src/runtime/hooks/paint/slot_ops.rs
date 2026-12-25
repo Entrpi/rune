@@ -10,7 +10,7 @@
 use rune_core::HashMap;
 use std::sync::OnceLock;
 
-use rune_motion::{NodeId, Path};
+use rune_motion::{Mover, NodeId, Path};
 
 use crate::frame::stage::{FrameExecPath, PaintKeepFastPathSnapshot};
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
@@ -55,7 +55,7 @@ pub struct PaintSlotHooks {
     #[doc(hidden)] pub paint_keep_stats: fn(&PaintState) -> PaintKeepFastPathSnapshot,
     #[doc(hidden)] pub last_frame_exec_path: fn(&PaintState) -> FrameExecPath,
     #[doc(hidden)] pub last_frame_paint_passes: fn(&PaintState) -> u8,
-    #[doc(hidden)] pub moving: fn(&RuntimeCore, Option<(NodeId, &Path)>, f64) -> Moving,
+    #[doc(hidden)] pub moving: fn(&RuntimeCore, Option<(NodeId, Mover, &Path)>, f64) -> Moving,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub keep_track_reasons: fn(&PaintState) -> bool,
     #[doc(hidden)] pub begin_frame_telemetry: fn(&mut PaintState, bool),
@@ -204,7 +204,7 @@ fn slot_ops() -> &'static PaintSlotHooks {
 #[inline] #[doc(hidden)] pub fn last_frame_exec_path(ps: &PaintState) -> FrameExecPath { if ps.keep.as_slot().is_none() { return FrameExecPath::default(); } (slot_ops().last_frame_exec_path)(ps) }
 #[inline] #[doc(hidden)] pub fn last_frame_paint_passes(ps: &PaintState) -> u8 { if ps.keep.as_slot().is_none() { return 0; } (slot_ops().last_frame_paint_passes)(ps) }
 /// The group that moves in the frame just painted, and its picture.
-#[inline] #[doc(hidden)] pub fn moving(rt: &RuntimeCore, away: Option<(NodeId, &Path)>, now: f64) -> Moving { (slot_ops().moving)(rt, away, now) }
+#[inline] #[doc(hidden)] pub fn moving(rt: &RuntimeCore, away: Option<(NodeId, Mover, &Path)>, now: f64) -> Moving { (slot_ops().moving)(rt, away, now) }
 #[cfg(any(test, feature = "test-helpers"))]
 #[inline] #[doc(hidden)] pub fn keep_track_reasons(ps: &PaintState) -> bool { ps.keep.as_slot().is_some() && (slot_ops().keep_track_reasons)(ps) }
 #[inline] #[doc(hidden)] pub fn begin_frame_telemetry(ps: &mut PaintState, track_reasons: bool) { if track_reasons || ps.keep.as_slot().is_some() { (slot_ops().begin_frame_telemetry)(ps, track_reasons); } }

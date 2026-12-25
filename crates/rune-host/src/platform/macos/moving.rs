@@ -15,7 +15,7 @@
 
 use std::ffi::c_void;
 
-use rune_motion::{Path, Vec2};
+use rune_motion::{Path, Pose, Vec2};
 use rune_present::away::Played;
 use rune_objc::core_graphics::CGColorSpace;
 use rune_objc::foundation::{NSArray, NSNumber};
@@ -61,6 +61,8 @@ pub(crate) struct Place {
     /// The part of the window it is seen in, in pixels.
     pub clip: [f32; 4],
     pub scale: f32,
+    /// What it is scaled about, in the window's pixels at offset zero.
+    pub anchor: [f32; 2],
 }
 
 impl Place {
@@ -238,7 +240,7 @@ impl GroupLayers {
     /// Goes on along `to` from `at` on.
     pub(crate) fn turn(&mut self, to: &Path, at: f64) {
         let Some(shown) = self.shown.as_mut() else { return };
-        shown.path.turn(to.between(shown.path.at(at), shown.group.place.on_pixels(to.target())), at);
+        shown.path.turn(to.between(shown.path.pose(at).offset, shown.group.place.on_pixels(to.target())), at);
         let mut tx = Transaction::begin();
         play(shown);
         tx.commit();
@@ -316,18 +318,21 @@ fn play(shown: &Shown) {
     // From a little ago: the first refresh to see this may be earlier than the clock says now.
     let begin = media_now().min(path.start()) - 2.0 / RATE;
     let steps = ((path.end() - begin) * RATE).ceil().clamp(1.0, (LONGEST + 1.0) * RATE) as usize;
-    let c = shown.group.place.crop.map(|v| f64::from(v) / f64::from(shown.group.place.scale));
-    let at = |k: usize| {
-        let t = begin + k as f64 / RATE;
-        let v = if k == steps { path.target() } else { shown.path.at(t) };
-        [c[0] + f64::from(v.x), c[1] + f64::from(v.y)]
+    let place = &shown.group.place;
+    let (c, about) = (place.crop.map(|v| f64::from(v) / f64::from(place.scale)), place.anchor.map(|v| f64::from(v) / f64::from(place.scale)));
+    // Where its upper left corner is, how much of it shows, and how large it is.
+    let looks = |p: Pose| {
+        let k = f64::from(p.scale);
+        [about[0] + (c[0] - about[0]) * k + f64::from(p.offset.x), about[1] + (c[1] - about[1]) * k + f64::from(p.offset.y), f64::from(p.opacity), k]
     };
-    let places: Vec<[f64; 2]> = (0..=steps).map(at).collect();
+    let places: Vec<[f64; 4]> = (0..=steps).map(|k| looks(if k == steps { path.rest() } else { shown.path.pose(begin + k as f64 / RATE) })).collect();
     let last = places[steps];
     // SAFETY: our own live layer and new objects on the main thread, inside an open transaction.
     unsafe {
         let (): () = msg_send![&*shown.group.layer, setPosition: CGPoint { x: last[0], y: last[1] }];
-        for (axis, key) in [(0, "position.x"), (1, "position.y")] {
+        let (): () = msg_send![&*shown.group.layer, setOpacity: last[2] as f32];
+        let (): () = msg_send![&*shown.group.layer, setValue: NSNumber::new_f64(last[3]).as_ptr(), forKeyPath: NSString::from_str("transform.scale").as_objc_ptr()];
+        for (axis, key) in [(0, "position.x"), (1, "position.y"), (2, "opacity"), (3, "transform.scale")] {
             let key = NSString::from_str(key);
             if places.iter().all(|p| p[axis] == last[axis]) { let (): () = msg_send![&*shown.group.layer, removeAnimationForKey: key.as_objc_ptr()]; continue; }
             let values: Vec<Retained<NSNumber>> = places.iter().map(|p| NSNumber::new_f64(p[axis])).collect();

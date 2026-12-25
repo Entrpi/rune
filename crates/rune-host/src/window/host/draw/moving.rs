@@ -4,7 +4,7 @@
 use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
 
 use rune_core::machine::Effects;
-use rune_motion::{NodeId, Vec2, prop};
+use rune_motion::{Mover, NodeId, Pose, Vec2};
 use rune_present::away::{Away, Effect, Event, Home, Seen};
 use rune_runtime::runtime::paint::spatial::{at_time::GroupPlace, rigid::moves_groups};
 use rune_runtime::runtime::hooks::paint::moving;
@@ -147,9 +147,9 @@ impl WindowFrame<'_> {
         let due = media(frame_time) + period;
         g.refresh = (due, period);
         let ahead = due - (rt.scene.store().now() + step.total());
-        g.away.before_step(rt.scene.store_mut(), prop::OFFSET, ahead, due - step.dt);
+        g.away.before_step(&mut rt.scene, ahead, due - step.dt);
         g.away.forget(due - OLDEST_INPUT);
-        (rt.paint.leaving.offered, rt.paint.leaving.id) = (offered, g.away.leg().map(|leg| leg.id));
+        (rt.paint.leaving.offered, rt.paint.leaving.id) = (offered, g.away.leg().map(|leg| (leg.id, leg.by)));
     }
 
     /// Whether this is an ordinary frame of a window that shows, drawn straight into its drawable.
@@ -167,7 +167,7 @@ impl WindowFrame<'_> {
     pub(super) fn plan_moving(&mut self) {
         if !moves_groups() { return; }
         let frame_time = self.state.frame_time.unwrap_or_else(crate::time::now);
-        let rt = self.host.app.rt();
+        let rt = self.host.app.rt_mut();
         let Some(l) = self.host.win.as_mut() else { return };
         let period = period(l);
         let g = &mut l.native.moving;
@@ -175,24 +175,31 @@ impl WindowFrame<'_> {
         // Work that ran past the refresh this frame was for is seen with a later one.
         let seen = due.max(now + period);
         let leg = g.away.leg();
-        let found = moving(rt, leg.as_ref().map(|l| (l.id, &l.path)), due);
-        g.picture = found.group.as_ref().and_then(|(_, p)| p.ok());
-        let too_long = |id: NodeId| rt.scene.store().path(id, prop::OFFSET, 0.0).is_ok_and(|p| p.end() - rt.scene.store().now() > LONGEST);
+        let found = moving(rt, leg.as_ref().map(|l| (l.id, l.by, &l.path)), due);
+        g.picture = found.group.as_ref().and_then(|(_, _, p)| p.ok());
+        let too_long = |id: NodeId, by: Mover| rt.scene.path(id, by, 0.0).is_ok_and(|p| p.end() - rt.scene.store().now() > LONGEST);
         let most = 1.5 * f64::from(l.config.width) * f64::from(l.config.height);
-        let group = found.group.map(|(id, p)| (id, match p {
+        let group = found.group.map(|(id, by, p)| (id, by, match p {
             Err(why) => Err(why),
             Ok(p) if f64::from(p.crop[2] - p.crop[0]) * f64::from(p.crop[3] - p.crop[1]) > most => Err(Home::TooBig),
             Ok(p) if leg.is_some() && p.content != g.content => Err(Home::Changes),
-            Ok(_) if too_long(id) => Err(Home::NotASpring),
+            Ok(_) if too_long(id, by) => Err(Home::NotASpring),
             Ok(_) if !rt.paint.leaving.offered => Err(Home::Window),
             Ok(_) => Ok(()),
         }));
         // Without a scope of its own the window can't leave it out: then it is home with this frame.
         let scoped = |id: NodeId| rt.paint.spatial.rigid.scopes.iter().any(|rs| rs.by_offset && rs.node_id == id);
-        let lost = leg.is_some_and(|leg| !scoped(leg.id));
-        let motion = if lost { rune_present::away::Motion::Other(Home::Changes) } else { g.away.motion(rt.scene.store(), prop::OFFSET, group, found.others) };
+        // One that the app has gone already isn't in the window's picture anyway.
+        let lost = leg.is_some_and(|leg| !scoped(leg.id) && rt.scene.contains(leg.id));
+        let motion = if lost { rune_present::away::Motion::Other(Home::Changes) } else { g.away.motion(&rt.scene, group, found.others) };
         let effects = g.away.step(Event::Frame { motion, due, seen, period });
         g.act(effects);
+        // Painted as if it were there, for a layer to show it on its way. The window does so itself with
+        // this frame, so it is painted once more, as it is.
+        if let Some(id) = rt.paint.leaving.finished && g.away.left_out_with(id).is_none() && !rt.scene.pose(id, Mover::Presence).unwrap_or(Pose::REST).close(&Pose::REST) {
+            (rt.paint.leaving.offered, rt.paint.leaving.id) = (false, None);
+            rune_runtime::runtime::hooks::paint::build(rt);
+        }
         if g.away.changes() { g.note(format_args!("changes hands or turns, due {:.3} seen {:.3}", due * 1e3, seen * 1e3)); }
         if g.away.patches() && let Some(surface) = l.surface.as_ref() { g.layers.find(&l.window, surface); }
     }
@@ -242,7 +249,7 @@ impl Host {
         if g.away.changes() && g.away.leg().is_none() && let Some(p) = g.picture {
             // A clear pixel around it, for a soft edge between pixels.
             let crop = [p.crop[0] - 1, p.crop[1] - 1, p.crop[2] + 1, p.crop[3] + 1];
-            let place = Place { crop, clip: p.clip, scale };
+            let place = Place { crop, clip: p.clip, scale, anchor: p.anchor };
             let ok = g.layers.draw(gpu, renderer, encoder, p.sid, place) && g.layers.make_patch(gpu, renderer, (l.config.width, l.config.height), f64::from(scale));
             let effects = g.away.step(Event::Ready(ok));
             g.act(effects);
@@ -264,8 +271,8 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let g = &mut l.native.moving;
         let rt = self.app.rt_mut();
-        g.away.after_present(rt.scene.store_mut(), prop::OFFSET);
-        rt.paint.leaving.id = g.away.leg().map(|leg| leg.id);
+        g.away.after_present(&mut rt.scene);
+        rt.paint.leaving.id = g.away.leg().map(|leg| (leg.id, leg.by));
     }
 
     /// Whenever the app wakes: see [`MovingGroup::settle`].
@@ -280,8 +287,12 @@ impl Host {
         let Some(at) = at else { return Some(None) };
         match l.native.moving.away.seen(l.native.moving.refreshed(media(at))) {
             Seen::AsPainted => Some(None),
-            Seen::At(id, place) => {
-                let scale = self.app.rt().env.scale;
+            Seen::At(id, by, pose) => {
+                let rt = self.app.rt();
+                let scale = rt.env.scale;
+                // Its size isn't looked at yet: at most a few points at its edges, as it comes in.
+                let own = if by == Mover::Presence { rt.scene.pose(id, Mover::Offset).map_or(Vec2::ZERO, |p| p.offset) } else { Vec2::ZERO };
+                let place = Vec2::new(own.x + pose.offset.x, own.y + pose.offset.y);
                 Some(self.app.rt_mut().paint.spatial.put_group(id, place, scale).map(|was| (was, place)))
             }
             Seen::Unknown => { let g = &l.native.moving; g.too_old.set(g.too_old.get() + 1); g.note(format_args!("input too old to place")); None }

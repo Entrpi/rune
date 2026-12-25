@@ -26,6 +26,11 @@ impl Scene {
         Path::presence([there, shows], eps, self.presence_pair(i), Vec2::new(frame.w, frame.h), self.store.reduced_motion())
     }
 
+    /// The opacity `id` has of its own, before any motion.
+    pub fn base_opacity(&self, id: NodeId) -> f32 {
+        match self.slot(id) { Some(i) => self.nodes[i].opacity, None => self.presented(id).map_or(1.0, |p| p.opacity) }
+    }
+
     /// The motion `by` gives `id`, on a clock that reads `ahead` more than the scene's.
     pub fn path(&self, id: NodeId, by: Mover, ahead: f64) -> Result<Path, NoPath> {
         match by {

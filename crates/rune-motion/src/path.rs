@@ -121,6 +121,12 @@ impl Path {
     /// How it is shown at `at`.
     pub fn pose(&self, at: f64) -> Pose { self.looks(self.at(at)) }
 
+    /// Whether it stays where it is, and as large, and only comes to show or stops showing.
+    pub fn only_fades(&self) -> bool {
+        let Look::Presence(at0, at1, _) = &self.look else { return false };
+        [at0, at1].iter().all(|fx| (1..6).all(|k| (fx[k] - FX_ID[k]).abs() < 1e-3))
+    }
+
     /// How it is shown when it has come to rest.
     pub fn rest(&self) -> Pose { self.looks(self.target()) }
 

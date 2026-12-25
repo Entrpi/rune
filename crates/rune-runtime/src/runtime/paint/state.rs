@@ -34,14 +34,18 @@ use super::*;
 #[doc(hidden)] pub struct Leaving {
     /// The window could give one away with this frame.
     #[doc(hidden)] pub offered: bool,
-    /// The one that is away.
-    #[doc(hidden)] pub id: Option<rune_motion::NodeId>,
+    /// The one that is away, and what moves it.
+    #[doc(hidden)] pub id: Option<(rune_motion::NodeId, rune_motion::Mover)>,
+    /// The one that starts with this frame and may be the next to go.
+    #[doc(hidden)] pub next: Option<(rune_motion::NodeId, rune_motion::Mover)>,
+    /// The one on its way in or out that this frame has painted as if it were there.
+    #[doc(hidden)] pub finished: Option<rune_motion::NodeId>,
 }
 
 impl Leaving {
-    /// Whether `id` is painted to be shown by itself: as it is at rest, for somebody else to move. A
-    /// group on its way that `starts` with this frame may be the next to go.
-    #[doc(hidden)] pub fn takes(self, id: rune_motion::NodeId, starts: bool) -> bool { self.id == Some(id) || (self.offered && self.id.is_none() && starts) }
+    /// What moves `id`, if it is painted to be shown by itself: as it is at rest, for somebody else to
+    /// move.
+    #[doc(hidden)] pub fn takes(&self, id: rune_motion::NodeId) -> Option<rune_motion::Mover> { self.id.or(self.next).filter(|(which, _)| *which == id).map(|(_, by)| by) }
 }
 
 /// Retained paint-pass scratch, reuse record, drawn geometry, layer caches and per-frame paint
