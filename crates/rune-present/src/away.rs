@@ -101,8 +101,8 @@ pub enum Event {
     /// The window's picture is known to be on the screen: that of the last frame that changed who shows
     /// the groups, or a later one.
     Shown,
-    /// Such a picture was dropped, or so the screen says. The one a Mac makes up when it has no display
-    /// connected says it of each.
+    /// Such a picture was dropped, or so the screen says. A virtual one can say it of each, though it is
+    /// seen.
     Lost,
     /// The window can't take part from now on, but still shows what it shows.
     GiveBack(Home),
