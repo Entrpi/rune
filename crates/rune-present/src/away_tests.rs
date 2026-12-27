@@ -532,9 +532,11 @@ fn long_mixed_up_runs_keep_the_laws() { long_runs(250, 0x2545_f491_4f6c_dd1d); }
 #[ignore = "a search, not a gate: about a minute"]
 fn every_order_of_three_turns_keeps_the_laws() {
     let all = turns();
-    for a in &all { for b in &all { for c in &all { for screen in SCREENS { for cast in &CASTS[3..] {
-        World::run(&[*a, *b, *c], screen, *cast).unwrap_or_else(|e| panic!("{e}, {cast:?} on {screen:?}: {}", told(&[*a, *b, *c])));
-    } } } } }
+    for a in &all { for b in &all { for c in &all { for cast in &CASTS[3..] {
+        let run = [*a, *b, *c];
+        for screen in SCREENS { World::run(&run, screen, *cast).unwrap_or_else(|e| panic!("{e}, {cast:?} on {screen:?}: {}", told(&run))); }
+        World::run_mute(&run, *cast).unwrap_or_else(|e| panic!("{e}, {cast:?} on a mute screen: {}", told(&run)));
+    } } } }
 }
 
 /// And over many long runs: `AWAY_RUNS` of them, from `AWAY_SEED`.
