@@ -101,6 +101,9 @@ pub enum Event {
     /// The window's picture is known to be on the screen: that of the last frame that changed who shows
     /// the groups, or a later one.
     Shown,
+    /// Such a picture was dropped, or so the screen says. The one a Mac makes up when it has no display
+    /// connected says it of each.
+    Lost,
     /// The window can't take part from now on, but still shows what it shows.
     GiveBack(Home),
     /// The window shows nothing any more, or has lost what drew it.
@@ -142,6 +145,9 @@ const PAST: usize = 16;
 const UNSEEN: f32 = 1.0 / 255.0;
 /// Sent out again when it is fainter than this, something is gone within a frame.
 const HARDLY: f32 = 0.01;
+/// So many pictures that got lost in a row were not: the screen just can't say. One that shows them loses
+/// two in a row at most, and three when the app drops frames on purpose.
+const LOST: u8 = 6;
 /// For how long groups that have to come home may wait for a frame that has them where the screen does.
 const PATIENCE: f64 = 0.1;
 
@@ -271,6 +277,8 @@ pub struct Away {
     why: Option<Home>,
     /// The window's last picture didn't get to the screen, so an older one is there.
     behind: bool,
+    /// How many pictures in a row got lost since the last that didn't, or since the patch came.
+    lost: u8,
 }
 
 impl Away {
@@ -415,11 +423,19 @@ impl Away {
                 Effects::none()
             }
             Event::Presented(ok) => self.presented(ok),
-            Event::Shown => match self.patch.take() {
-                None => Effects::none(),
-                Some(_) if self.is_away() => Effects::one(Effect::Bare),
-                Some(_) => Effects::two(Effect::Hide, Effect::Bare),
-            },
+            Event::Shown => {
+                self.lost = 0;
+                match self.patch.take() {
+                    None => Effects::none(),
+                    Some(_) if self.is_away() => Effects::one(Effect::Bare),
+                    Some(_) => Effects::two(Effect::Hide, Effect::Bare),
+                }
+            }
+            Event::Lost if !self.patched() && !self.is_away() => Effects::none(),
+            Event::Lost => {
+                self.lost += 1;
+                if self.lost < LOST { Effects::one(Effect::Whole) } else { self.step(Event::Shown) }
+            }
             Event::GiveBack(why) => {
                 // The frame under way was never shown.
                 let effects = if self.changes() { self.step(Event::Presented(false)) } else { Effects::none() };
@@ -539,6 +555,8 @@ impl Away {
     }
 
     fn presented(&mut self, ok: bool) -> Effects<Effect> {
+        // A new patch waits for its own picture.
+        if ok && self.patches() { self.lost = 0; }
         let redo = self.redo.take();
         let of = |legs: &Legs| legs.iter().map(|leg| (leg.id, leg.by)).collect();
         match std::mem::take(&mut self.state) {

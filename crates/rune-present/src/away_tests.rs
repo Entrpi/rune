@@ -103,7 +103,10 @@ struct World {
     /// or if it has to, because one got lost: it hears of that when the refresh is over that it was for.
     drawn: Has,
     whole: bool,
-    lost: Option<i64>,
+    /// The refreshes for which pictures were that it hears got lost.
+    lost: Vec<i64>,
+    /// The screen shows every picture, and says that it lost it.
+    mute: bool,
     /// The app itself put something somewhere while a patch hid it, which is seen when that goes.
     hid: bool,
     /// Since when they have to come home.
@@ -148,7 +151,7 @@ impl World {
         for id in groups.iter().map(|g| g.id).chain([OTHER]) { scene.store_mut().set(id, prop::OFFSET, Vec2::ZERO); }
         scene.frame_at(0.0);
         let at_rest = groups.iter().map(|_| Some((0.0, 0.0))).chain([None]).take(2).collect::<Vec<_>>();
-        Self { scene, groups, away: Away::default(), k: 1, last: 0.0, running: false, spins: false, windows: vec![(0, [at_rest[0], at_rest[1]])], layers: vec![(0, [Layer::Gone; 2])], patches: vec![(0, Cover::Bare)], hidden: Vec::new(), excused: Vec::new(), turned: Vec::new(), thrown: Vec::new(), lifts: 0, stays: 0, lag, after, stale: Vec::new(), old: None, failed: false, drawn: [at_rest[0], at_rest[1]], whole: false, lost: None, hid: false, asked: None, back: None }
+        Self { scene, groups, away: Away::default(), k: 1, last: 0.0, running: false, spins: false, windows: vec![(0, [at_rest[0], at_rest[1]])], layers: vec![(0, [Layer::Gone; 2])], patches: vec![(0, Cover::Bare)], hidden: Vec::new(), excused: Vec::new(), turned: Vec::new(), thrown: Vec::new(), lifts: 0, stays: 0, lag, after, stale: Vec::new(), old: None, failed: false, drawn: [at_rest[0], at_rest[1]], whole: false, lost: Vec::new(), mute: false, hid: false, asked: None, back: None }
     }
 
     /// Where the app has a group.
@@ -245,8 +248,11 @@ impl World {
     /// seen at `k + 1`, and its picture then or one later.
     fn frame(&mut self, t: Turn) {
         let begin = self.k as f64 * P;
-        if self.back.is_some_and(|r| r < self.k) { self.back = None; let e = self.away.step(Event::Shown); self.effects(e, self.k + 1, [None; 2]); }
-        if self.lost.is_some_and(|r| r < self.k) { self.lost = None; self.whole |= self.away.patched() || self.away.is_away(); }
+        // However many got lost since it last looked, it hears of it once, and not if one was shown.
+        let (shown, lost) = (self.back.is_some_and(|r| r < self.k), self.lost.iter().any(|r| *r < self.k));
+        if shown { self.back = None; }
+        self.lost.retain(|r| *r >= self.k);
+        if shown || lost { let e = self.away.step(if shown { Event::Shown } else { Event::Lost }); self.effects(e, self.k + 1, [None; 2]); }
         if t.fault == Fault::Drop {
             let e = self.away.step(Event::Drop);
             self.back = None;
@@ -305,12 +311,13 @@ impl World {
         if draws { (self.drawn, self.whole) = (has, !ok && self.away.is_away()); }
         if draws && ok {
             // A patch waits for the picture it came with, or for a later one.
-            if self.away.hands_over() { self.back = None; }
+            if self.away.hands_over() { self.back = None; self.lost.clear(); }
             let waits = self.away.patched() || self.away.patches();
             // Handed over, and dropped by the system.
-            if t.fault == Fault::Lost { if waits || self.away.hands_over() { self.lost = Some(there); } } else {
+            if (t.fault == Fault::Lost || self.mute) && (waits || self.away.hands_over()) { self.lost.push(there); }
+            if t.fault != Fault::Lost {
                 self.windows.push((there, has));
-                if waits { self.back.get_or_insert(there); }
+                if waits && !self.mute { self.back.get_or_insert(there); }
                 if let Some(since) = self.old.take() { self.stale.push((since, there)); }
             }
         }
@@ -411,13 +418,18 @@ impl World {
         Ok(())
     }
 
-    fn run(turns: &[Turn], screen: Screen, cast: Cast) -> Result<Self, String> {
-        let mut w = Self::new(screen, cast);
+    fn run(turns: &[Turn], screen: Screen, cast: Cast) -> Result<Self, String> { Self::new(screen, cast).walk(turns) }
+
+    /// On a screen that never says that it has shown something.
+    fn run_mute(turns: &[Turn], cast: Cast) -> Result<Self, String> { Self { mute: true, ..Self::new((1, 0.0), cast) }.walk(turns) }
+
+    fn walk(self, turns: &[Turn]) -> Result<Self, String> {
+        let mut w = self;
         w.frame(QUIET);
         for t in turns { w.frame(*t); }
         // Until everything has come to rest, and a little longer.
         let mut still = 0;
-        for _ in 0..200 { w.frame(QUIET); still = if w.running || w.away.is_away() { 0 } else { still + 1 }; if still == 7 { break; } }
+        for _ in 0..200 { w.frame(QUIET); still = if w.running || w.away.is_away() { 0 } else { still + 1 }; if still == 7 + if w.mute { i32::from(LOST) } else { 0 } { break; } }
         w.k -= 1;
         w.check()?;
         if w.away.is_away() || w.away.leaves_out() || !matches!(w.layers.last(), Some((_, [Layer::Gone, Layer::Gone]))) || !matches!(w.patches.last().unwrap().1, Cover::Bare) { return Err("still away after everything has come to rest".into()); }
@@ -447,6 +459,7 @@ fn must(turns: &[Turn]) -> World {
     // Two together only on a Mac's: [`fails`] has them on all.
     for cast in &CASTS[..3] { on(SCREENS[2], *cast); }
     for screen in SCREENS { on(screen, CASTS[3]); }
+    for cast in CASTS { World::run_mute(turns, cast).unwrap_or_else(|e| panic!("{e}, {cast:?} on a mute screen: {}", told(turns))); }
     SCREENS.map(|screen| on(screen, ALONE)).into_iter().next_back().unwrap()
 }
 
@@ -490,7 +503,7 @@ fn told(run: &[Turn]) -> String {
     out
 }
 
-fn fails(run: &[Turn]) -> bool { SCREENS.iter().any(|s| CASTS.iter().any(|cast| World::run(run, *s, *cast).is_err())) }
+fn fails(run: &[Turn]) -> bool { CASTS.iter().any(|cast| World::run_mute(run, *cast).is_err() || SCREENS.iter().any(|s| World::run(run, *s, *cast).is_err())) }
 
 /// The run without whatever it fails without too.
 fn shortest(mut run: Vec<Turn>) -> Vec<Turn> {
@@ -786,4 +799,29 @@ fn a_way_out_that_is_cut_short_is_over_at_once() {
         w.frame(turn(Act::Gone, 0.0, Fault::No));
         assert!(!w.away.is_away(), "{cast:?}, after {gap}: it doesn't go on over what is there now");
     } }
+}
+
+#[test]
+fn a_screen_that_never_says_what_it_shows_gets_a_few_more_pictures_and_then_none() {
+    let mut w = World { mute: true, ..World::new((1, 0.0), ALONE) };
+    w.frame(turn(Act::To(180.0), 0.0, Fault::No));
+    let (mut needed, mut home) = (Vec::new(), 0);
+    for _ in 0..120 {
+        w.frame(QUIET);
+        needed.push(w.away.patched() && !w.away.is_away());
+        home += i32::from(!w.away.is_away());
+    }
+    let asked = needed.iter().filter(|n| **n).count();
+    assert!(home > 60 && asked <= usize::from(LOST) + 3, "asked for {asked} more in {home} refreshes at rest");
+    assert!(matches!(w.layers.last(), Some((_, [Layer::Gone, Layer::Gone]))) && matches!(w.patches.last().unwrap().1, Cover::Bare), "and all of ours is gone");
+}
+
+#[test]
+fn a_screen_that_says_so_in_the_end_is_waited_for() {
+    let mut w = World::new((1, 0.0), ALONE);
+    w.frame(turn(Act::To(180.0), 0.0, Fault::No));
+    while w.away.is_away() { w.frame(QUIET); }
+    for _ in 1..LOST { assert_eq!(w.away.step(Event::Lost).into_iter().collect::<Vec<_>>(), [Effect::Whole]); assert!(w.away.patched()); }
+    assert_eq!(w.away.step(Event::Shown).into_iter().collect::<Vec<_>>(), [Effect::Hide, Effect::Bare]);
+    assert!(w.away.step(Event::Lost).into_iter().next().is_none(), "nothing waits any more");
 }

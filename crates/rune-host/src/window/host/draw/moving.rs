@@ -108,14 +108,15 @@ impl MovingGroup {
         if self.away.patched() || self.away.patches() || self.away.hands_over() { when_shown(frame, self.fate.clone()); }
     }
 
-    /// Takes the patch away, once the screen has the window's own picture. Returns whether that takes
-    /// another picture, as the last one was dropped.
+    /// Takes the patch away, once the screen has the window's own picture, or can't say whether it has.
+    /// Returns whether that takes another picture, as the last one was dropped.
     #[doc(hidden)] pub fn settle(&mut self) -> bool {
         let fate = self.fate.swap(Fate::Open as u8, Ordering::AcqRel);
         if fate != Fate::Open as u8 { self.note(format_args!("the window's picture {}", if fate == Fate::Shown as u8 { "is there" } else { "got lost" })); }
-        if fate == Fate::Shown as u8 { let e = self.away.step(Event::Shown); self.act(e); }
-        let again = (self.away.patched() || self.away.is_away()) && fate == Fate::Dropped as u8;
-        self.whole |= again;
+        if fate == Fate::Open as u8 { return false; }
+        let effects = self.away.step(if fate == Fate::Shown as u8 { Event::Shown } else { Event::Lost });
+        let again = effects.clone().into_iter().any(|e| e == Effect::Whole);
+        self.act(effects);
         again
     }
 
